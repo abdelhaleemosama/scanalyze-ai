@@ -1,0 +1,419 @@
+"""3D CNN Feature Extractor with MedicalNet pretrained weights."""
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from typing import Optional, Tuple
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class BasicBlock3D(nn.Module):
+    """Basic 3D residual block."""
+    expansion = 1
+    
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        downsample: Optional[nn.Module] = None,
+    ):
+        super().__init__()
+        self.conv1 = nn.Conv3d(
+            in_channels, out_channels, kernel_size=3,
+            stride=stride, padding=1, bias=False
+        )
+        self.bn1 = nn.BatchNorm3d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv3d(
+            out_channels, out_channels, kernel_size=3,
+            stride=1, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm3d(out_channels)
+        self.downsample = downsample
+        self.stride = stride
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = x
+        
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+        
+        out = self.conv2(out)
+        out = self.bn2(out)
+        
+        if self.downsample is not None:
+            identity = self.downsample(x)
+        
+        out += identity
+        out = self.relu(out)
+        
+        return out
+
+
+class Bottleneck3D(nn.Module):
+    """Bottleneck 3D residual block."""
+    expansion = 4
+    
+    def __init__(
+        self,
+        in_channels: int,
+        out_channels: int,
+        stride: int = 1,
+        downsample: Optional[nn.Module] = None,
+    ):
+        super().__init__()
+        self.conv1 = nn.Conv3d(in_channels, out_channels, kernel_size=1, bias=False)
+        self.bn1 = nn.BatchNorm3d(out_channels)
+        self.conv2 = nn.Conv3d(
+            out_channels, out_channels, kernel_size=3,
+            stride=stride, padding=1, bias=False
+        )
+        self.bn2 = nn.BatchNorm3d(out_channels)
+        self.conv3 = nn.Conv3d(
+            out_channels, out_channels * self.expansion,
+            kernel_size=1, bias=False
+        )
+        self.bn3 = nn.BatchNorm3d(out_channels * self.expansion)
+        self.relu = nn.ReLU(inplace=True)
+        self.downsample = downsample
+        self.stride = stride
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        identity = x
+        
+        out = self.conv1(x)
+        out = self.bn1(out)
+        out = self.relu(out)
+        
+        out = self.conv2(out)
+        out = self.bn2(out)
+        out = self.relu(out)
+        
+        out = self.conv3(out)
+        out = self.bn3(out)
+        
+        if self.downsample is not None:
+            identity = self.downsample(x)
+        
+        out += identity
+        out = self.relu(out)
+        
+        return out
+
+
+class ResNet3D(nn.Module):
+    """3D ResNet backbone."""
+    
+    def __init__(
+        self,
+        block,
+        layers: list,
+        in_channels: int = 1,
+        num_classes: int = 1000,
+        zero_init_residual: bool = False,
+    ):
+        super().__init__()
+        self.in_channels = 64
+        
+        self.conv1 = nn.Conv3d(
+            in_channels, 64, kernel_size=7, stride=2, padding=3, bias=False
+        )
+        self.bn1 = nn.BatchNorm3d(64)
+        self.relu = nn.ReLU(inplace=True)
+        self.maxpool = nn.MaxPool3d(kernel_size=3, stride=2, padding=1)
+        
+        self.layer1 = self._make_layer(block, 64, layers[0])
+        self.layer2 = self._make_layer(block, 128, layers[1], stride=2)
+        self.layer3 = self._make_layer(block, 256, layers[2], stride=2)
+        self.layer4 = self._make_layer(block, 512, layers[3], stride=2)
+        
+        self.avgpool = nn.AdaptiveAvgPool3d((1, 1, 1))
+        self.fc = nn.Linear(512 * block.expansion, num_classes)
+        
+        # Initialize weights
+        for m in self.modules():
+            if isinstance(m, nn.Conv3d):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+            elif isinstance(m, nn.BatchNorm3d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+        
+        if zero_init_residual:
+            for m in self.modules():
+                if isinstance(m, Bottleneck3D):
+                    nn.init.constant_(m.bn3.weight, 0)
+                elif isinstance(m, BasicBlock3D):
+                    nn.init.constant_(m.bn2.weight, 0)
+    
+    def _make_layer(
+        self,
+        block,
+        out_channels: int,
+        blocks: int,
+        stride: int = 1,
+    ) -> nn.Sequential:
+        downsample = None
+        if stride != 1 or self.in_channels != out_channels * block.expansion:
+            downsample = nn.Sequential(
+                nn.Conv3d(
+                    self.in_channels, out_channels * block.expansion,
+                    kernel_size=1, stride=stride, bias=False
+                ),
+                nn.BatchNorm3d(out_channels * block.expansion),
+            )
+        
+        layers = []
+        layers.append(block(self.in_channels, out_channels, stride, downsample))
+        self.in_channels = out_channels * block.expansion
+        
+        for _ in range(1, blocks):
+            layers.append(block(self.in_channels, out_channels))
+        
+        return nn.Sequential(*layers)
+    
+    def forward_features(self, x: torch.Tensor) -> torch.Tensor:
+        """Extract features without classification head."""
+        x = self.conv1(x)
+        x = self.bn1(x)
+        x = self.relu(x)
+        x = self.maxpool(x)
+        
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+        
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        
+        return x
+    
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.forward_features(x)
+        x = self.fc(x)
+        return x
+
+
+def resnet50_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
+    """ResNet-50 3D model."""
+    model = ResNet3D(Bottleneck3D, [3, 4, 6, 3], **kwargs)
+    if pretrained:
+        _load_medicalnet_weights(model, 'resnet50')
+    return model
+
+
+def resnet34_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
+    """ResNet-34 3D model."""
+    model = ResNet3D(BasicBlock3D, [3, 4, 6, 3], **kwargs)
+    if pretrained:
+        _load_medicalnet_weights(model, 'resnet34')
+    return model
+
+
+def resnet18_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
+    """ResNet-18 3D model."""
+    model = ResNet3D(BasicBlock3D, [2, 2, 2, 2], **kwargs)
+    if pretrained:
+        _load_medicalnet_weights(model, 'resnet18')
+    return model
+
+
+def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
+    """Load MedicalNet pretrained weights if available."""
+    try:
+        import os
+        weights_dir = os.environ.get('MEDICALNET_WEIGHTS_DIR', './weights')
+        weights_path = f"{weights_dir}/medicalnet_{architecture}.pth"
+        
+        if os.path.exists(weights_path):
+            state_dict = torch.load(weights_path, map_location='cpu')
+            # Handle different state dict formats
+            if 'state_dict' in state_dict:
+                state_dict = state_dict['state_dict']
+            
+            # Remove module prefix if present
+            state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
+            
+            # Load with partial matching
+            model_dict = model.state_dict()
+            pretrained_dict = {k: v for k, v in state_dict.items() 
+                            if k in model_dict and v.shape == model_dict[k].shape}
+            model_dict.update(pretrained_dict)
+            model.load_state_dict(model_dict)
+            logger.info(f"Loaded MedicalNet weights: {len(pretrained_dict)}/{len(model_dict)} layers")
+        else:
+            logger.warning(f"MedicalNet weights not found at {weights_path}, using random init")
+    except Exception as e:
+        logger.warning(f"Failed to load MedicalNet weights: {e}")
+
+
+class DualPathCNN(nn.Module):
+    """
+    Dual-path 3D CNN for processing lung and mediastinum windows.
+    """
+    
+    def __init__(
+        self,
+        backbone: str = "resnet50",
+        pretrained: bool = True,
+        output_dim: int = 2048,
+    ):
+        super().__init__()
+        
+        # Create two parallel backbones
+        if backbone == "resnet50":
+            self.lung_path = resnet50_3d(pretrained=pretrained, in_channels=1)
+            self.med_path = resnet50_3d(pretrained=pretrained, in_channels=1)
+            backbone_dim = 2048
+        elif backbone == "resnet34":
+            self.lung_path = resnet34_3d(pretrained=pretrained, in_channels=1)
+            self.med_path = resnet34_3d(pretrained=pretrained, in_channels=1)
+            backbone_dim = 512
+        elif backbone == "resnet18":
+            self.lung_path = resnet18_3d(pretrained=pretrained, in_channels=1)
+            self.med_path = resnet18_3d(pretrained=pretrained, in_channels=1)
+            backbone_dim = 512
+        else:
+            raise ValueError(f"Unknown backbone: {backbone}")
+        
+        # Remove classification heads
+        self.lung_path.fc = nn.Identity()
+        self.med_path.fc = nn.Identity()
+        
+        self.backbone_dim = backbone_dim
+        self.output_dim = output_dim
+        
+        # Optional projection
+        if output_dim != backbone_dim * 2:
+            self.projection = nn.Linear(backbone_dim * 2, output_dim)
+        else:
+            self.projection = None
+        
+        logger.info(f"DualPathCNN: backbone={backbone}, output_dim={output_dim}")
+    
+    def forward(
+        self,
+        lung_window: torch.Tensor,
+        mediastinum_window: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Forward pass.
+        
+        Args:
+            lung_window: (B, 1, D, H, W) lung-windowed volume
+            mediastinum_window: (B, 1, D, H, W) mediastinum-windowed volume
+            
+        Returns:
+            Combined features (B, output_dim)
+        """
+        # Ensure channel dimension
+        if lung_window.dim() == 4:
+            lung_window = lung_window.unsqueeze(1)
+        if mediastinum_window.dim() == 4:
+            mediastinum_window = mediastinum_window.unsqueeze(1)
+        
+        # Extract features from both paths
+        lung_features = self.lung_path.forward_features(lung_window)
+        med_features = self.med_path.forward_features(mediastinum_window)
+        
+        # Concatenate
+        combined = torch.cat([lung_features, med_features], dim=1)
+        
+        # Optional projection
+        if self.projection is not None:
+            combined = self.projection(combined)
+        
+        return combined
+
+
+class FeatureExtractor(nn.Module):
+    """
+    Complete feature extractor: Dual-path CNN + Radiomics MLP + Late Fusion.
+    """
+    
+    def __init__(
+        self,
+        backbone: str = "resnet50",
+        pretrained: bool = True,
+        cnn_output_dim: int = 4096,
+        radiomics_input_dim: int = 1500,
+        radiomics_hidden_dim: int = 512,
+        radiomics_output_dim: int = 256,
+        fused_dim: int = 512,
+        dropout: float = 0.3,
+    ):
+        super().__init__()
+        
+        # CNN for image features
+        self.cnn = DualPathCNN(
+            backbone=backbone,
+            pretrained=pretrained,
+            output_dim=cnn_output_dim,
+        )
+        
+        # MLP for radiomics features
+        self.radiomics_mlp = nn.Sequential(
+            nn.Linear(radiomics_input_dim, radiomics_hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(radiomics_hidden_dim, radiomics_output_dim),
+            nn.ReLU(inplace=True),
+        )
+        
+        # Late fusion
+        self.fusion = nn.Sequential(
+            nn.Linear(cnn_output_dim + radiomics_output_dim, fused_dim),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+        )
+        
+        self.output_dim = fused_dim
+        
+        logger.info(f"FeatureExtractor: fused_dim={fused_dim}")
+    
+    def forward(
+        self,
+        lung_window: torch.Tensor,
+        mediastinum_window: torch.Tensor,
+        radiomics: torch.Tensor,
+    ) -> torch.Tensor:
+        """
+        Forward pass.
+        
+        Args:
+            lung_window: (B, 1, D, H, W) or (B, D, H, W)
+            mediastinum_window: (B, 1, D, H, W) or (B, D, H, W)
+            radiomics: (B, radiomics_dim)
+            
+        Returns:
+            Fused features (B, fused_dim)
+        """
+        # CNN features
+        cnn_features = self.cnn(lung_window, mediastinum_window)
+        
+        # Radiomics features
+        radiomics_features = self.radiomics_mlp(radiomics)
+        
+        # Late fusion
+        combined = torch.cat([cnn_features, radiomics_features], dim=1)
+        fused = self.fusion(combined)
+        
+        return fused
+    
+    def freeze_early_layers(self) -> None:
+        """Freeze early CNN layers for fine-tuning."""
+        for path in [self.cnn.lung_path, self.cnn.med_path]:
+            for name, param in path.named_parameters():
+                if any(layer in name for layer in ['conv1', 'bn1', 'layer1', 'layer2', 'layer3']):
+                    param.requires_grad = False
+        logger.info("Froze early CNN layers")
+    
+    def unfreeze_all(self) -> None:
+        """Unfreeze all parameters."""
+        for param in self.parameters():
+            param.requires_grad = True
+        logger.info("Unfroze all parameters")

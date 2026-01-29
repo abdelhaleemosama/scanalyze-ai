@@ -1,0 +1,47 @@
+# Core Deep Learning
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.24.0
+scipy>=1.10.0
+
+# Medical Imaging
+pydicom>=2.3.0
+SimpleITK>=2.2.0
+nibabel>=5.0.0
+pyradiomics>=3.0.1
+totalsegmentator>=2.0.0
+
+# NLP
+transformers>=4.30.0
+tokenizers>=0.13.0
+sentencepiece>=0.1.99
+
+# Knowledge Graph / Medical Ontologies
+requests>=2.28.0
+sparqlwrapper>=2.0.0
+
+# Data Processing
+pandas>=2.0.0
+scikit-learn>=1.2.0
+Pillow>=9.5.0
+h5py>=3.8.0
+tqdm>=4.65.0
+
+# Configuration
+pyyaml>=6.0
+python-dotenv>=1.0.0
+
+# Logging & Monitoring
+tensorboard>=2.13.0
+wandb>=0.15.0
+
+# Utilities
+colorama>=0.4.6
+tabulate>=0.9.0
+
+# Optional: Interpretability
+captum>=0.6.0
+shap>=0.42.0
+
+# Testing
+pytest>=7.3.0

@@ -1,0 +1,289 @@
+"""Inference predictor for deployment."""
+
+import torch
+import torch.nn as nn
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple, Union
+import numpy as np
+import logging
+
+from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner, ReportGenerator
+from preprocessing import Preprocessor
+from data.tokenizer import ReportTokenizer
+from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
+
+logger = logging.getLogger(__name__)
+
+
+class Predictor:
+    """
+    End-to-end predictor for CT scan analysis.
+    Handles preprocessing, inference, and postprocessing.
+    """
+    
+    def __init__(
+        self,
+        feature_extractor: FeatureExtractor,
+        finding_classifier: FindingClassifier,
+        diagnosis_reasoner: DiagnosisReasoner,
+        report_generator: Optional[ReportGenerator] = None,
+        preprocessor: Optional[Preprocessor] = None,
+        tokenizer: Optional[ReportTokenizer] = None,
+        device: str = 'cuda',
+        finding_threshold: float = 0.5,
+    ):
+        """
+        Initialize predictor.
+        
+        Args:
+            feature_extractor: Feature extraction model
+            finding_classifier: Finding classification model
+            diagnosis_reasoner: Diagnosis reasoning model
+            report_generator: Report generation model (optional)
+            preprocessor: Data preprocessor (optional)
+            tokenizer: Report tokenizer (optional)
+            device: Device to use
+            finding_threshold: Threshold for finding predictions
+        """
+        self.device = device
+        self.finding_threshold = finding_threshold
+        
+        # Models
+        self.feature_extractor = feature_extractor.to(device).eval()
+        self.finding_classifier = finding_classifier.to(device).eval()
+        self.diagnosis_reasoner = diagnosis_reasoner.to(device).eval()
+        self.report_generator = report_generator.to(device).eval() if report_generator else None
+        
+        # Preprocessor
+        self.preprocessor = preprocessor
+        
+        # Tokenizer
+        self.tokenizer = tokenizer
+        
+        # Labels
+        self.finding_names = TARGET_FINDINGS
+        self.diagnosis_names = TARGET_DIAGNOSES
+    
+    @torch.no_grad()
+    def predict(
+        self,
+        lung_window: torch.Tensor,
+        mediastinum_window: torch.Tensor,
+        radiomics: torch.Tensor,
+        generate_report: bool = True,
+        num_beams: int = 5,
+        max_report_length: int = 512,
+    ) -> Dict[str, Union[np.ndarray, str, List[str]]]:
+        """
+        Run inference on preprocessed data.
+        
+        Args:
+            lung_window: Lung window CT volume (B, 1, D, H, W)
+            mediastinum_window: Mediastinum window CT volume (B, 1, D, H, W)
+            radiomics: Radiomics features (B, F)
+            generate_report: Whether to generate report
+            num_beams: Beam size for report generation
+            max_report_length: Maximum report length
+            
+        Returns:
+            Dictionary with predictions
+        """
+        # Move to device
+        lung_window = lung_window.to(self.device)
+        mediastinum_window = mediastinum_window.to(self.device)
+        radiomics = radiomics.to(self.device)
+        
+        # Feature extraction
+        features = self.feature_extractor(lung_window, mediastinum_window, radiomics)
+        
+        # Finding classification
+        finding_logits = self.finding_classifier(features)
+        finding_probs = torch.sigmoid(finding_logits)
+        
+        # Diagnosis prediction
+        diagnosis_logits = self.diagnosis_reasoner(finding_probs)
+        diagnosis_probs = torch.softmax(diagnosis_logits, dim=1)
+        
+        # Binary finding predictions
+        finding_preds = (finding_probs > self.finding_threshold).float()
+        
+        # Top diagnosis
+        diagnosis_idx = diagnosis_probs.argmax(dim=1)
+        
+        results = {
+            'finding_probs': finding_probs.cpu().numpy(),
+            'finding_preds': finding_preds.cpu().numpy(),
+            'diagnosis_probs': diagnosis_probs.cpu().numpy(),
+            'diagnosis_idx': diagnosis_idx.cpu().numpy(),
+            'features': features.cpu().numpy(),
+        }
+        
+        # Add human-readable labels
+        results['predicted_findings'] = self._decode_findings(finding_preds[0].cpu().numpy())
+        results['predicted_diagnosis'] = self.diagnosis_names[diagnosis_idx[0].item()]
+        results['diagnosis_confidence'] = diagnosis_probs[0, diagnosis_idx[0]].item()
+        
+        # Generate report
+        if generate_report and self.report_generator is not None and self.tokenizer is not None:
+            report_ids, attention = self.report_generator.generate(
+                features,
+                diagnosis_idx,
+                max_length=max_report_length,
+                num_beams=num_beams,
+            )
+            
+            report_text = self.tokenizer.decode(report_ids[0].cpu().numpy())
+            results['generated_report'] = report_text
+            results['attention_weights'] = attention
+        
+        return results
+    
+    def predict_from_dicom(
+        self,
+        dicom_dir: str,
+        generate_report: bool = True,
+    ) -> Dict[str, Union[np.ndarray, str, List[str]]]:
+        """
+        Run inference on DICOM directory.
+        
+        Args:
+            dicom_dir: Path to DICOM directory
+            generate_report: Whether to generate report
+            
+        Returns:
+            Dictionary with predictions
+        """
+        if self.preprocessor is None:
+            raise ValueError("Preprocessor not available")
+        
+        # Preprocess
+        preprocessed = self.preprocessor.preprocess_case(dicom_dir)
+        
+        if preprocessed is None:
+            raise ValueError(f"Failed to preprocess: {dicom_dir}")
+        
+        # Convert to tensors and add batch dimension
+        lung_window = torch.tensor(preprocessed['lung_window']).float().unsqueeze(0).unsqueeze(0)
+        mediastinum_window = torch.tensor(preprocessed['mediastinum_window']).float().unsqueeze(0).unsqueeze(0)
+        radiomics = torch.tensor(preprocessed['radiomics']).float().unsqueeze(0)
+        
+        return self.predict(
+            lung_window,
+            mediastinum_window,
+            radiomics,
+            generate_report=generate_report,
+        )
+    
+    def _decode_findings(self, finding_preds: np.ndarray) -> List[str]:
+        """Decode finding predictions to names."""
+        return [
+            self.finding_names[i]
+            for i in range(len(finding_preds))
+            if finding_preds[i] > 0.5
+        ]
+    
+    def get_finding_confidence(self, finding_probs: np.ndarray) -> Dict[str, float]:
+        """Get confidence scores for each finding."""
+        return {
+            name: float(prob)
+            for name, prob in zip(self.finding_names, finding_probs)
+        }
+    
+    def get_diagnosis_ranking(
+        self,
+        diagnosis_probs: np.ndarray,
+        top_k: int = 5,
+    ) -> List[Tuple[str, float]]:
+        """Get top-k diagnosis predictions with confidence."""
+        sorted_idx = np.argsort(diagnosis_probs)[::-1][:top_k]
+        return [
+            (self.diagnosis_names[idx], float(diagnosis_probs[idx]))
+            for idx in sorted_idx
+        ]
+
+
+def load_model_for_inference(
+    checkpoint_path: str,
+    config,
+    include_report_generator: bool = True,
+    device: str = 'cuda',
+) -> Predictor:
+    """
+    Load trained model for inference.
+    
+    Args:
+        checkpoint_path: Path to model checkpoint
+        config: Model configuration
+        include_report_generator: Whether to load report generator
+        device: Device to use
+        
+    Returns:
+        Configured Predictor
+    """
+    # Create models
+    feature_extractor = FeatureExtractor(
+        backbone=config.model.backbone,
+        pretrained=False,  # Will load weights
+        cnn_output_dim=config.model.cnn_feature_dim * 2,
+        radiomics_input_dim=config.data.radiomics_features_dim,
+        radiomics_hidden_dim=config.model.radiomics_hidden_dim,
+        radiomics_output_dim=config.model.radiomics_output_dim,
+        fused_dim=config.model.fused_feature_dim,
+        dropout=0.0,  # No dropout for inference
+    )
+    
+    finding_classifier = FindingClassifier(
+        input_dim=config.model.fused_feature_dim,
+        hidden_dims=config.model.finding_hidden_dims,
+        num_findings=config.data.num_findings,
+        dropout=0.0,
+    )
+    
+    diagnosis_reasoner = DiagnosisReasoner(
+        num_findings=config.data.num_findings,
+        hidden_dims=config.model.diagnosis_hidden_dims,
+        num_diagnoses=config.data.num_diagnoses,
+        dropout=0.0,
+    )
+    
+    report_generator = None
+    if include_report_generator:
+        report_generator = ReportGenerator(
+            feature_dim=config.model.fused_feature_dim,
+            num_diagnoses=config.data.num_diagnoses,
+            vocab_size=config.model.vocab_size,
+            d_model=config.model.decoder_dim,
+            nhead=config.model.decoder_heads,
+            num_decoder_layers=config.model.decoder_layers,
+            dim_feedforward=config.model.decoder_ff_dim,
+            dropout=0.0,
+            max_length=config.model.max_report_length,
+        )
+    
+    # Load checkpoint
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    
+    feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+    finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
+    diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
+    
+    if report_generator and 'report_generator_state_dict' in checkpoint:
+        report_generator.load_state_dict(checkpoint['report_generator_state_dict'])
+    
+    logger.info(f"Loaded model from {checkpoint_path}")
+    
+    # Create preprocessor
+    preprocessor = Preprocessor(config.data)
+    
+    # Create tokenizer
+    tokenizer = ReportTokenizer(vocab_file=config.data.vocab_file)
+    
+    return Predictor(
+        feature_extractor=feature_extractor,
+        finding_classifier=finding_classifier,
+        diagnosis_reasoner=diagnosis_reasoner,
+        report_generator=report_generator,
+        preprocessor=preprocessor,
+        tokenizer=tokenizer,
+        device=device,
+    )

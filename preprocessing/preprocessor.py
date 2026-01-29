@@ -1,0 +1,292 @@
+"""
+Main preprocessor that orchestrates the full preprocessing pipeline.
+"""
+
+import numpy as np
+from pathlib import Path
+from typing import Dict, Optional, Tuple, Union
+import logging
+import json
+
+from .dicom_loader import DicomLoader, load_dicom_series
+from .windowing import apply_lung_window, apply_mediastinum_window
+from .volume_processor import VolumeProcessor
+from .radiomics_extractor import RadiomicsExtractor, create_lung_mask
+
+logger = logging.getLogger(__name__)
+
+
+class Preprocessor:
+    """
+    Full preprocessing pipeline for CT scans.
+    
+    Pipeline:
+    1. Load DICOM series
+    2. Apply windowing (lung + mediastinum)
+    3. Resample to target spacing
+    4. Resize to target shape
+    5. Extract radiomics features
+    6. Save preprocessed data
+    """
+    
+    def __init__(
+        self,
+        target_spacing: Tuple[float, float, float] = (1.5, 1.0, 1.0),
+        target_shape: Tuple[int, int, int] = (128, 256, 256),
+        radiomics_dim: int = 1500,
+        extract_radiomics: bool = True,
+        dicom_backend: str = "auto",
+    ):
+        """
+        Initialize the preprocessor.
+        
+        Args:
+            target_spacing: Target voxel spacing (D, H, W) in mm
+            target_shape: Target volume shape (D, H, W)
+            radiomics_dim: Number of radiomics features
+            extract_radiomics: Whether to extract radiomics features
+            dicom_backend: DICOM loading backend
+        """
+        self.target_spacing = target_spacing
+        self.target_shape = target_shape
+        self.radiomics_dim = radiomics_dim
+        self.extract_radiomics = extract_radiomics
+        
+        self.dicom_loader = DicomLoader(backend=dicom_backend)
+        self.volume_processor = VolumeProcessor(
+            target_spacing=target_spacing,
+            target_shape=target_shape,
+        )
+        
+        if extract_radiomics:
+            self.radiomics_extractor = RadiomicsExtractor()
+        else:
+            self.radiomics_extractor = None
+        
+        logger.info(
+            f"Preprocessor initialized: shape={target_shape}, "
+            f"spacing={target_spacing}, radiomics={extract_radiomics}"
+        )
+    
+    def preprocess(
+        self,
+        dicom_dir: Union[str, Path],
+    ) -> Dict[str, np.ndarray]:
+        """
+        Preprocess a single case.
+        
+        Args:
+            dicom_dir: Path to directory containing DICOM files
+            
+        Returns:
+            Dictionary with preprocessed data:
+            - 'lung_window': Lung-windowed volume
+            - 'mediastinum_window': Mediastinum-windowed volume
+            - 'radiomics': Radiomics feature vector
+            - 'original_shape': Original volume shape
+            - 'original_spacing': Original voxel spacing
+        """
+        dicom_dir = Path(dicom_dir)
+        logger.info(f"Preprocessing: {dicom_dir}")
+        
+        # 1. Load DICOM
+        volume_hu, metadata = self.dicom_loader.load_series(dicom_dir)
+        original_shape = volume_hu.shape
+        original_spacing = metadata.get('spacing', (1.0, 1.0, 1.0))
+        
+        logger.debug(f"Loaded volume: shape={original_shape}, spacing={original_spacing}")
+        
+        # 2. Extract radiomics (on original HU volume before windowing)
+        if self.extract_radiomics and self.radiomics_extractor:
+            # Create simple lung mask for radiomics
+            lung_mask = create_lung_mask(volume_hu)
+            radiomics = self.radiomics_extractor.extract(volume_hu, lung_mask)
+            
+            # Ensure consistent dimension
+            if len(radiomics) < self.radiomics_dim:
+                radiomics = np.pad(radiomics, (0, self.radiomics_dim - len(radiomics)))
+            elif len(radiomics) > self.radiomics_dim:
+                radiomics = radiomics[:self.radiomics_dim]
+        else:
+            radiomics = np.zeros(self.radiomics_dim, dtype=np.float32)
+        
+        # 3. Apply windowing
+        lung_window = apply_lung_window(volume_hu)
+        mediastinum_window = apply_mediastinum_window(volume_hu)
+        
+        # 4. Resample and resize
+        lung_window = self.volume_processor.process(
+            lung_window, original_spacing, resample=True, resize=True
+        )
+        mediastinum_window = self.volume_processor.process(
+            mediastinum_window, original_spacing, resample=True, resize=True
+        )
+        
+        logger.debug(f"Final shape: {lung_window.shape}")
+        
+        return {
+            'lung_window': lung_window.astype(np.float32),
+            'mediastinum_window': mediastinum_window.astype(np.float32),
+            'radiomics': radiomics.astype(np.float32),
+            'original_shape': np.array(original_shape),
+            'original_spacing': np.array(original_spacing),
+        }
+    
+    def preprocess_and_save(
+        self,
+        dicom_dir: Union[str, Path],
+        output_path: Union[str, Path],
+        metadata: Optional[Dict] = None,
+    ) -> Path:
+        """
+        Preprocess a case and save to .npz file.
+        
+        Args:
+            dicom_dir: Path to DICOM directory
+            output_path: Path for output .npz file
+            metadata: Optional additional metadata to save
+            
+        Returns:
+            Path to saved file
+        """
+        output_path = Path(output_path)
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        
+        # Preprocess
+        data = self.preprocess(dicom_dir)
+        
+        # Add metadata
+        if metadata:
+            for key, value in metadata.items():
+                if isinstance(value, str):
+                    # Save strings as bytes
+                    data[key] = np.array(value.encode('utf-8'))
+                elif isinstance(value, (int, float)):
+                    data[key] = np.array(value)
+        
+        # Save
+        np.savez_compressed(output_path, **data)
+        logger.info(f"Saved preprocessed data to: {output_path}")
+        
+        return output_path
+
+
+def preprocess_case(
+    dicom_dir: Union[str, Path],
+    output_path: Optional[Union[str, Path]] = None,
+    target_shape: Tuple[int, int, int] = (128, 256, 256),
+    extract_radiomics: bool = True,
+) -> Union[Dict[str, np.ndarray], Path]:
+    """
+    Convenience function to preprocess a single case.
+    
+    Args:
+        dicom_dir: Path to DICOM directory
+        output_path: If provided, saves to this path
+        target_shape: Target volume shape
+        extract_radiomics: Whether to extract radiomics
+        
+    Returns:
+        Preprocessed data dict, or path to saved file
+    """
+    preprocessor = Preprocessor(
+        target_shape=target_shape,
+        extract_radiomics=extract_radiomics,
+    )
+    
+    if output_path:
+        return preprocessor.preprocess_and_save(dicom_dir, output_path)
+    else:
+        return preprocessor.preprocess(dicom_dir)
+
+
+def preprocess_dataset(
+    data_dir: Union[str, Path],
+    output_dir: Union[str, Path],
+    dataset_type: str = "tier1",
+    target_shape: Tuple[int, int, int] = (128, 256, 256),
+    num_workers: int = 1,
+) -> Dict[str, int]:
+    """
+    Preprocess an entire dataset.
+    
+    Args:
+        data_dir: Root data directory
+        output_dir: Output directory for preprocessed files
+        dataset_type: 'tier1' (folder structure) or 'tier2' (with reports)
+        target_shape: Target volume shape
+        num_workers: Number of parallel workers
+        
+    Returns:
+        Statistics dictionary
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from tqdm import tqdm
+    
+    data_dir = Path(data_dir)
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    
+    preprocessor = Preprocessor(target_shape=target_shape)
+    
+    # Find all cases
+    cases = []
+    if dataset_type == "tier1":
+        # Tier1: folder structure (diagnosis/case_id/)
+        for diagnosis_dir in data_dir.iterdir():
+            if diagnosis_dir.is_dir():
+                diagnosis = diagnosis_dir.name
+                for case_dir in diagnosis_dir.iterdir():
+                    if case_dir.is_dir():
+                        cases.append({
+                            'dicom_dir': case_dir,
+                            'diagnosis': diagnosis,
+                            'case_id': case_dir.name,
+                            'output_path': output_dir / diagnosis / f"{case_dir.name}.npz",
+                        })
+    else:
+        # Tier2: scans/ and reports/ structure
+        scans_dir = data_dir / "scans"
+        for case_dir in scans_dir.iterdir():
+            if case_dir.is_dir():
+                cases.append({
+                    'dicom_dir': case_dir,
+                    'case_id': case_dir.name,
+                    'output_path': output_dir / f"{case_dir.name}.npz",
+                })
+    
+    logger.info(f"Found {len(cases)} cases to preprocess")
+    
+    # Process
+    stats = {'success': 0, 'failed': 0, 'total': len(cases)}
+    
+    def process_case(case_info):
+        try:
+            metadata = {'diagnosis': case_info.get('diagnosis', ''), 'case_id': case_info['case_id']}
+            preprocessor.preprocess_and_save(
+                case_info['dicom_dir'],
+                case_info['output_path'],
+                metadata=metadata,
+            )
+            return True
+        except Exception as e:
+            logger.error(f"Failed to process {case_info['case_id']}: {e}")
+            return False
+    
+    if num_workers > 1:
+        with ThreadPoolExecutor(max_workers=num_workers) as executor:
+            futures = {executor.submit(process_case, c): c for c in cases}
+            for future in tqdm(as_completed(futures), total=len(cases), desc="Preprocessing"):
+                if future.result():
+                    stats['success'] += 1
+                else:
+                    stats['failed'] += 1
+    else:
+        for case_info in tqdm(cases, desc="Preprocessing"):
+            if process_case(case_info):
+                stats['success'] += 1
+            else:
+                stats['failed'] += 1
+    
+    logger.info(f"Preprocessing complete: {stats['success']}/{stats['total']} successful")
+    return stats

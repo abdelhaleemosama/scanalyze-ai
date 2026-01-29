@@ -1,0 +1,159 @@
+"""Multi-label finding classifier."""
+
+import torch
+import torch.nn as nn
+from typing import List, Optional
+import logging
+
+logger = logging.getLogger(__name__)
+
+
+class FindingClassifier(nn.Module):
+    """
+    Multi-label classifier for detecting radiological findings.
+    """
+    
+    def __init__(
+        self,
+        input_dim: int = 512,
+        hidden_dims: Optional[List[int]] = None,
+        num_findings: int = 30,
+        dropout: float = 0.3,
+    ):
+        """
+        Initialize the finding classifier.
+        
+        Args:
+            input_dim: Input feature dimension (from feature extractor)
+            hidden_dims: Hidden layer dimensions
+            num_findings: Number of findings to predict
+            dropout: Dropout probability
+        """
+        super().__init__()
+        
+        if hidden_dims is None:
+            hidden_dims = [256, 128]
+        
+        # Build classifier
+        layers = []
+        in_dim = input_dim
+        
+        for hidden_dim in hidden_dims:
+            layers.extend([
+                nn.Linear(in_dim, hidden_dim),
+                nn.BatchNorm1d(hidden_dim),
+                nn.ReLU(inplace=True),
+                nn.Dropout(dropout),
+            ])
+            in_dim = hidden_dim
+        
+        # Output layer (no activation - use BCEWithLogitsLoss)
+        layers.append(nn.Linear(in_dim, num_findings))
+        
+        self.classifier = nn.Sequential(*layers)
+        self.num_findings = num_findings
+        
+        # Initialize
+        self._init_weights()
+        
+        logger.info(f"FindingClassifier: {input_dim} -> {hidden_dims} -> {num_findings}")
+    
+    def _init_weights(self):
+        """Initialize weights."""
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                if m.bias is not None:
+                    nn.init.constant_(m.bias, 0)
+            elif isinstance(m, nn.BatchNorm1d):
+                nn.init.constant_(m.weight, 1)
+                nn.init.constant_(m.bias, 0)
+    
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass.
+        
+        Args:
+            features: (B, input_dim) features from feature extractor
+            
+        Returns:
+            logits: (B, num_findings) unnormalized predictions
+        """
+        return self.classifier(features)
+    
+    def predict_proba(self, features: torch.Tensor) -> torch.Tensor:
+        """Get probabilities."""
+        logits = self.forward(features)
+        return torch.sigmoid(logits)
+    
+    def predict(self, features: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
+        """Get binary predictions."""
+        probs = self.predict_proba(features)
+        return (probs >= threshold).float()
+
+
+class AttentionFindingClassifier(nn.Module):
+    """
+    Finding classifier with self-attention to capture finding correlations.
+    """
+    
+    def __init__(
+        self,
+        input_dim: int = 512,
+        hidden_dim: int = 256,
+        num_findings: int = 30,
+        num_heads: int = 4,
+        dropout: float = 0.3,
+    ):
+        super().__init__()
+        
+        # Project to hidden dim
+        self.input_proj = nn.Linear(input_dim, hidden_dim)
+        
+        # Create finding queries
+        self.finding_queries = nn.Parameter(torch.randn(num_findings, hidden_dim))
+        
+        # Multi-head attention
+        self.attention = nn.MultiheadAttention(
+            hidden_dim, num_heads, dropout=dropout, batch_first=True
+        )
+        
+        # Output projection
+        self.output_proj = nn.Sequential(
+            nn.Linear(hidden_dim, hidden_dim // 2),
+            nn.ReLU(inplace=True),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim // 2, 1),
+        )
+        
+        self.num_findings = num_findings
+        
+        # Initialize queries
+        nn.init.xavier_uniform_(self.finding_queries)
+    
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """
+        Forward pass with attention.
+        
+        Args:
+            features: (B, input_dim)
+            
+        Returns:
+            logits: (B, num_findings)
+        """
+        batch_size = features.size(0)
+        
+        # Project features
+        features_proj = self.input_proj(features)  # (B, hidden_dim)
+        features_proj = features_proj.unsqueeze(1)  # (B, 1, hidden_dim)
+        
+        # Expand queries for batch
+        queries = self.finding_queries.unsqueeze(0).expand(batch_size, -1, -1)  # (B, F, hidden_dim)
+        
+        # Attention: queries attend to features
+        attended, _ = self.attention(queries, features_proj, features_proj)  # (B, F, hidden_dim)
+        
+        # Project each finding to logit
+        logits = self.output_proj(attended).squeeze(-1)  # (B, F)
+        
+        return logits
