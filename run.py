@@ -117,17 +117,16 @@ def run_preprocessing(args, config, logger):
     output_dir = Path(args.output_dir) / 'preprocessed'
     output_dir.mkdir(parents=True, exist_ok=True)
     
-    preprocessor = Preprocessor(config.data)
-    
     # Preprocess dataset
     results = preprocess_dataset(
-        input_dir=str(data_dir),
+        data_dir=str(data_dir),
         output_dir=str(output_dir),
-        config=config.data,
+        dataset_type="tier1",
+        target_shape=config.data.target_shape,
         num_workers=args.num_workers,
     )
     
-    logger.info(f"Preprocessing complete. Processed {results['processed']} cases.")
+    logger.info(f"Preprocessing complete. {results['success']}/{results['total']} cases successful.")
     logger.info(f"Output saved to: {output_dir}")
     
     return output_dir
@@ -135,8 +134,9 @@ def run_preprocessing(args, config, logger):
 
 def run_tier1_training(args, config, logger):
     """Run Tier 1 training (diagnosis-only)."""
-    from data import Tier1Dataset, create_data_loaders
+    from data import Tier1Dataset, get_train_transforms, get_val_transforms
     from knowledge_graph import SoftLabelGenerator
+    import torch.utils.data
     
     logger.info("Starting Tier 1 training...")
     
@@ -159,27 +159,41 @@ def run_tier1_training(args, config, logger):
     # Create soft label generator
     soft_label_gen = SoftLabelGenerator()
     
+    # Create transforms
+    train_transform = get_train_transforms(config)
+    val_transform = get_val_transforms(config)
+    
     # Create datasets
     train_dataset = Tier1Dataset(
         data_dir=str(data_dir / 'train'),
         soft_label_generator=soft_label_gen,
-        augmentation=True,
+        transform=train_transform,
     )
     
     val_dataset = Tier1Dataset(
         data_dir=str(data_dir / 'val'),
         soft_label_generator=soft_label_gen,
-        augmentation=False,
+        transform=val_transform,
     )
     
     logger.info(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
     
     # Create data loaders
-    train_loader, val_loader = create_data_loaders(
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        batch_size=args.batch_size or config.tier1.batch_size,
+    batch_size = args.batch_size or config.tier1.batch_size
+    train_loader = torch.utils.data.DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
         num_workers=args.num_workers,
+        pin_memory=True,
+        drop_last=True,
+    )
+    val_loader = torch.utils.data.DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=True,
     )
     
     # Create trainer (optimized or standard)
@@ -238,7 +252,8 @@ def run_tier1_training(args, config, logger):
 def run_tier2_training(args, config, logger):
     """Run Tier 2 training (with full labels and reports)."""
     from training import Tier2Trainer, create_tier2_trainer
-    from data import Tier2Dataset, create_data_loaders
+    from data import Tier2Dataset, get_train_transforms, get_val_transforms
+    import torch.utils.data
     
     logger.info("Starting Tier 2 training...")
     
@@ -249,25 +264,39 @@ def run_tier2_training(args, config, logger):
     # Data directory
     data_dir = Path(args.preprocessed_dir or args.data_dir)
     
+    # Create transforms
+    train_transform = get_train_transforms(config)
+    val_transform = get_val_transforms(config)
+    
     # Create datasets
     train_dataset = Tier2Dataset(
         data_dir=str(data_dir / 'train'),
-        augmentation=True,
+        transform=train_transform,
     )
     
     val_dataset = Tier2Dataset(
         data_dir=str(data_dir / 'val'),
-        augmentation=False,
+        transform=val_transform,
     )
     
     logger.info(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
     
     # Create data loaders
-    train_loader, val_loader = create_data_loaders(
-        train_dataset=train_dataset,
-        val_dataset=val_dataset,
-        batch_size=args.batch_size or config.tier2.batch_size,
+    batch_size = args.batch_size or config.tier2.batch_size
+    train_loader = torch.utils.data.DataLoader(
+        train_dataset,
+        batch_size=batch_size,
+        shuffle=True,
         num_workers=args.num_workers,
+        pin_memory=True,
+        drop_last=True,
+    )
+    val_loader = torch.utils.data.DataLoader(
+        val_dataset,
+        batch_size=batch_size,
+        shuffle=False,
+        num_workers=args.num_workers,
+        pin_memory=True,
     )
     
     # Create trainer with Tier 1 weights
