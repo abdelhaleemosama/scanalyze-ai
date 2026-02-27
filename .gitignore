@@ -1,0 +1,74 @@
+# ── Python ───────────────────────────────────────────────────────────
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+*.egg
+*.egg-info/
+dist/
+build/
+eggs/
+*.manifest
+*.spec
+pip-log.txt
+pip-delete-this-directory.txt
+
+# ── Virtual Environments ────────────────────────────────────────────
+.env
+.venv
+env/
+venv/
+ENV/
+
+# ── IDE / Editor ────────────────────────────────────────────────────
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+Thumbs.db
+
+# ── Jupyter Notebooks ──────────────────────────────────────────────
+.ipynb_checkpoints/
+
+# ── ML Artifacts ────────────────────────────────────────────────────
+# Checkpoints & saved models
+checkpoints/
+*.pth
+*.pt
+*.ckpt
+*.h5
+*.onnx
+
+# Output directories
+output/
+logs/
+runs/
+wandb/
+
+# Cache (KG API responses, data registry, etc.)
+cache/
+*.cache
+
+# ── Data ────────────────────────────────────────────────────────────
+# Raw / preprocessed data (too large for git)
+data_raw/
+preprocessed/
+*.npz
+*.npy
+*.nii
+*.nii.gz
+*.dcm
+*.dicom
+
+# ── Misc ────────────────────────────────────────────────────────────
+*.log
+*.csv
+*.tsv
+*.pkl
+*.pickle
+*.joblib
+.pytest_cache/
+htmlcov/
+.coverage
