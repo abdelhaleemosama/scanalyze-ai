@@ -1,10 +1,14 @@
 """
 Soft label generator using medical knowledge graphs.
 Generates probabilistic labels with confidence weights for training.
+
+Supports two modes:
+1. Registry-based (preferred): Uses DataRegistry for dynamic findings/diagnoses
+2. Legacy fallback: Uses hardcoded TARGET_FINDINGS for backward compatibility
 """
 
 import numpy as np
-from typing import Tuple, Dict, Optional
+from typing import Tuple, Dict, Optional, List, TYPE_CHECKING
 import logging
 
 from .medical_knowledge_graph import MedicalKnowledgeGraph
@@ -13,6 +17,9 @@ from .diagnosis_finding_mappings import (
     FINDING_TO_INDEX,
     normalize_diagnosis_name,
 )
+
+if TYPE_CHECKING:
+    from .data_registry import DataRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -23,10 +30,15 @@ class SoftLabelGenerator:
     
     Uses medical knowledge graphs to infer which findings are likely
     present for a given diagnosis, along with confidence weights.
+    
+    Can work in two modes:
+    - With a DataRegistry (dynamic, preferred): Pass registry= to __init__
+    - Without (legacy fallback): Uses hardcoded TARGET_FINDINGS list
     """
     
     def __init__(
         self,
+        registry: Optional['DataRegistry'] = None,
         cache_path: Optional[str] = None,
         use_online_apis: bool = False,
         incidental_finding_prob: float = 0.1,
@@ -36,21 +48,34 @@ class SoftLabelGenerator:
         Initialize the soft label generator.
         
         Args:
+            registry: DataRegistry instance (preferred). If provided, uses dynamic
+                      findings/diagnoses from data + KG discovery.
             cache_path: Path to cache knowledge graph queries
             use_online_apis: Whether to use online knowledge graph APIs
             incidental_finding_prob: Base probability for incidental findings
             absent_finding_weight: Weight for absent findings (uncertainty)
         """
-        self.kg = MedicalKnowledgeGraph(
-            cache_path=cache_path,
-            use_online_apis=use_online_apis,
-        )
+        self.registry = registry
         self.incidental_finding_prob = incidental_finding_prob
         self.absent_finding_weight = absent_finding_weight
         
-        self.target_findings = TARGET_FINDINGS
-        self.finding_to_index = FINDING_TO_INDEX
-        self.num_findings = len(TARGET_FINDINGS)
+        if registry is not None:
+            # Dynamic mode: use registry
+            self.target_findings = registry.findings
+            self.finding_to_index = registry.finding_to_index
+            self.num_findings = registry.num_findings
+            self.kg = None  # Not needed — registry has all mappings
+            logger.info(f"SoftLabelGenerator: using DataRegistry ({self.num_findings} findings)")
+        else:
+            # Legacy fallback mode: use hardcoded lists + KG queries
+            self.kg = MedicalKnowledgeGraph(
+                cache_path=cache_path,
+                use_online_apis=use_online_apis,
+            )
+            self.target_findings = TARGET_FINDINGS
+            self.finding_to_index = FINDING_TO_INDEX
+            self.num_findings = len(TARGET_FINDINGS)
+            logger.info(f"SoftLabelGenerator: legacy mode ({self.num_findings} curated findings)")
     
     def generate_soft_labels(
         self,
@@ -66,10 +91,17 @@ class SoftLabelGenerator:
             labels: numpy array of shape (num_findings,) with probabilities [0, 1]
             weights: numpy array of shape (num_findings,) with confidence weights [0, 1]
         """
-        # Get findings from knowledge graph
+        if self.registry is not None:
+            # Use DataRegistry mappings
+            return self.registry.get_soft_labels(
+                diagnosis,
+                incidental_finding_prob=self.incidental_finding_prob,
+                absent_finding_weight=self.absent_finding_weight,
+            )
+        
+        # Legacy path: query KG directly
         finding_scores = self.kg.get_findings_for_diagnosis(diagnosis)
         
-        # Initialize arrays
         labels = np.zeros(self.num_findings, dtype=np.float32)
         weights = np.zeros(self.num_findings, dtype=np.float32)
         
@@ -77,15 +109,11 @@ class SoftLabelGenerator:
             if finding in self.finding_to_index:
                 idx = self.finding_to_index[finding]
                 labels[idx] = score
-                # Weight based on confidence: higher for associated findings
                 weights[idx] = 0.3 + 0.7 * score
         
-        # For findings not associated with this diagnosis
         for i, finding in enumerate(self.target_findings):
             if weights[i] == 0:
-                # Small probability of incidental finding
                 labels[i] = self.incidental_finding_prob
-                # Medium confidence that it's absent
                 weights[i] = self.absent_finding_weight
         
         return labels, weights
@@ -146,6 +174,12 @@ class SoftLabelGenerator:
         Returns:
             List of finding names expected for this diagnosis
         """
+        if self.registry is not None:
+            mappings = self.registry.diagnosis_to_findings.get(
+                normalize_diagnosis_name(diagnosis), {}
+            )
+            return [f for f, s in mappings.items() if s >= threshold]
+        
         finding_scores = self.kg.get_findings_for_diagnosis(diagnosis)
         return [f for f, s in finding_scores.items() if s >= threshold]
     
@@ -161,13 +195,13 @@ class SoftLabelGenerator:
         """
         labels, weights = self.generate_batch_labels(diagnoses)
         
-        # Average positive rate per finding
         finding_rates = {}
         for i, finding in enumerate(self.target_findings):
             finding_rates[finding] = float(labels[:, i].mean())
         
         stats = {
             "num_samples": len(diagnoses),
+            "num_findings": self.num_findings,
             "avg_findings_per_sample": float((labels > 0.5).sum(axis=1).mean()),
             "finding_rates": finding_rates,
             "avg_label_confidence": float(weights.mean()),
@@ -180,12 +214,21 @@ class HardLabelExtractor:
     """
     Extract hard labels from fully-labeled data (reports with explicit findings).
     Used for Tier 2 training data.
+    
+    Supports two modes:
+    - With a DataRegistry: Dynamic findings from data + KG
+    - Without (legacy): Uses hardcoded TARGET_FINDINGS list
     """
     
-    def __init__(self):
-        self.target_findings = TARGET_FINDINGS
-        self.finding_to_index = FINDING_TO_INDEX
-        self.num_findings = len(TARGET_FINDINGS)
+    def __init__(self, registry: Optional['DataRegistry'] = None):
+        if registry is not None:
+            self.target_findings = registry.findings
+            self.finding_to_index = registry.finding_to_index
+            self.num_findings = registry.num_findings
+        else:
+            self.target_findings = TARGET_FINDINGS
+            self.finding_to_index = FINDING_TO_INDEX
+            self.num_findings = len(TARGET_FINDINGS)
     
     def extract_labels(
         self,
@@ -203,8 +246,7 @@ class HardLabelExtractor:
         labels = np.zeros(self.num_findings, dtype=np.float32)
         
         for finding, present in findings_dict.items():
-            # Normalize finding name
-            finding_normalized = finding.lower().replace(" ", "_").replace("-", "_")
+            finding_normalized = finding.lower().strip().replace(" ", "_").replace("-", "_")
             
             if finding_normalized in self.finding_to_index:
                 idx = self.finding_to_index[finding_normalized]
@@ -218,7 +260,7 @@ class HardLabelExtractor:
     ) -> np.ndarray:
         """
         Extract labels from free-text findings description.
-        Uses keyword matching (simplified approach).
+        Uses keyword matching against all known findings (from registry or curated).
         
         Args:
             findings_text: Free-text description of findings
@@ -229,46 +271,51 @@ class HardLabelExtractor:
         labels = np.zeros(self.num_findings, dtype=np.float32)
         text_lower = findings_text.lower()
         
-        # Keywords for each finding
-        finding_keywords = {
-            "nodule": ["nodule", "nodular"],
-            "mass": ["mass", "tumor", "lesion"],
-            "ground_glass_opacity": ["ground glass", "ground-glass", "ggo"],
-            "consolidation": ["consolidation", "consolidated"],
-            "pleural_effusion": ["pleural effusion", "effusion"],
-            "lymphadenopathy": ["lymphadenopathy", "lymph node", "adenopathy"],
-            "cavitation": ["cavitation", "cavity", "cavitary"],
-            "calcification": ["calcification", "calcified"],
-            "atelectasis": ["atelectasis", "atelectatic"],
-            "bronchiectasis": ["bronchiectasis"],
-            "emphysema": ["emphysema", "emphysematous"],
-            "fibrosis": ["fibrosis", "fibrotic"],
-            "honeycombing": ["honeycombing", "honeycomb"],
-            "tree_in_bud": ["tree-in-bud", "tree in bud"],
-            "air_bronchogram": ["air bronchogram"],
-            "pneumothorax": ["pneumothorax"],
-            "cardiomegaly": ["cardiomegaly", "enlarged heart"],
-            "pericardial_effusion": ["pericardial effusion"],
-            "aortic_aneurysm": ["aortic aneurysm", "aneurysm"],
-            "pulmonary_embolism": ["pulmonary embolism", "pe ", "emboli"],
-            "interlobular_septal_thickening": ["septal thickening", "interlobular"],
-            "centrilobular_nodules": ["centrilobular"],
-            "peribronchial_thickening": ["peribronchial", "bronchial thickening"],
-            "mosaic_attenuation": ["mosaic attenuation", "mosaic pattern"],
-            "air_trapping": ["air trapping"],
-            "mediastinal_mass": ["mediastinal mass"],
-            "hilar_enlargement": ["hilar enlargement", "hilar lymph"],
-            "pleural_thickening": ["pleural thickening"],
-            "rib_fracture": ["rib fracture", "fractured rib"],
-            "spine_lesion": ["spine lesion", "vertebral lesion"],
-        }
-        
-        for finding, keywords in finding_keywords.items():
+        # For each known finding, check if its name (or common variants) appear in text
+        for finding in self.target_findings:
             if finding in self.finding_to_index:
                 idx = self.finding_to_index[finding]
-                for keyword in keywords:
+                # Check the finding name itself (with underscores replaced by spaces)
+                finding_text = finding.replace("_", " ")
+                if finding_text in text_lower:
+                    labels[idx] = 1.0
+                    continue
+                # Check the raw finding name
+                if finding in text_lower:
+                    labels[idx] = 1.0
+                    continue
+                # Check additional common keywords from curated list
+                extra_keywords = _FINDING_KEYWORDS.get(finding, [])
+                for keyword in extra_keywords:
                     if keyword in text_lower:
                         labels[idx] = 1.0
                         break
         
         return labels
+
+
+# Additional keywords for text extraction (supplements the finding name itself)
+_FINDING_KEYWORDS: Dict[str, List[str]] = {
+    "nodule": ["nodular"],
+    "mass": ["tumor", "lesion"],
+    "ground_glass_opacity": ["ground-glass", "ggo"],
+    "consolidation": ["consolidated"],
+    "pleural_effusion": ["effusion"],
+    "lymphadenopathy": ["lymph node", "adenopathy"],
+    "cavitation": ["cavity", "cavitary"],
+    "calcification": ["calcified"],
+    "atelectasis": ["atelectatic"],
+    "emphysema": ["emphysematous"],
+    "fibrosis": ["fibrotic"],
+    "honeycombing": ["honeycomb"],
+    "tree_in_bud": ["tree-in-bud"],
+    "cardiomegaly": ["enlarged heart"],
+    "pulmonary_embolism": ["pe ", "emboli"],
+    "interlobular_septal_thickening": ["septal thickening", "interlobular"],
+    "centrilobular_nodules": ["centrilobular"],
+    "peribronchial_thickening": ["peribronchial", "bronchial thickening"],
+    "mosaic_attenuation": ["mosaic pattern"],
+    "hilar_enlargement": ["hilar lymph"],
+    "rib_fracture": ["fractured rib"],
+    "spine_lesion": ["vertebral lesion"],
+}
