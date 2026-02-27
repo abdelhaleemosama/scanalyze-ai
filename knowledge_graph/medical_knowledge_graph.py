@@ -17,6 +17,8 @@ except ImportError:
 
 from .diagnosis_finding_mappings import (
     DIAGNOSIS_TO_FINDINGS,
+    CURATED_DIAGNOSIS_TO_FINDINGS,
+    CURATED_FINDINGS,
     FINDING_TO_INDEX,
     TARGET_FINDINGS,
     FINDING_SNOMED_CODES,
@@ -248,3 +250,214 @@ class MedicalKnowledgeGraph:
                 return known
         
         return None
+    
+    # ── Dynamic discovery methods (used by DataRegistry) ────────────────
+    
+    def get_findings_for_diagnosis_dynamic(
+        self,
+        diagnosis: str,
+    ) -> Dict[str, float]:
+        """
+        Get ALL findings associated with a diagnosis — not limited to any hardcoded list.
+        
+        Unlike get_findings_for_diagnosis() which only returns scores for TARGET_FINDINGS,
+        this method returns EVERY finding the KG sources know about, using their
+        natural names (normalized to snake_case). This is used by DataRegistry
+        to dynamically build the complete findings vocabulary.
+        
+        Sources (merged in priority order):
+        1. Curated mappings (highest confidence)
+        2. SNOMED-CT API relationships (if available)
+        3. RadLex API findings (if available)
+        
+        Args:
+            diagnosis: Diagnosis name (will be normalized)
+            
+        Returns:
+            Dict mapping finding names (snake_case) to confidence scores [0, 1]
+        """
+        diagnosis_normalized = normalize_diagnosis_name(diagnosis)
+        result: Dict[str, float] = {}
+        
+        # Source 1: Curated mappings
+        if diagnosis_normalized in CURATED_DIAGNOSIS_TO_FINDINGS:
+            curated = CURATED_DIAGNOSIS_TO_FINDINGS[diagnosis_normalized]
+            for finding, score in curated.items():
+                result[finding] = max(result.get(finding, 0), score)
+        
+        # Source 2: SNOMED-CT (returns arbitrary finding names, not limited to hardcoded list)
+        if self.use_online_apis and self.umls_api_key:
+            snomed_findings = self._query_snomed_dynamic(diagnosis_normalized)
+            for finding, score in snomed_findings.items():
+                if finding not in result:
+                    result[finding] = score * 0.8
+                else:
+                    result[finding] = max(result[finding], score * 0.8)
+        
+        # Source 3: RadLex (returns arbitrary finding names)
+        if self.use_online_apis and self.bioportal_api_key:
+            radlex_findings = self._query_radlex_dynamic(diagnosis_normalized)
+            for finding, score in radlex_findings.items():
+                if finding not in result:
+                    result[finding] = score * 0.75
+                else:
+                    result[finding] = max(result[finding], score * 0.75)
+        
+        return result
+    
+    def _query_snomed_dynamic(self, diagnosis: str) -> Dict[str, float]:
+        """
+        Query SNOMED-CT for ALL findings, returning natural names (not limited to hardcoded list).
+        """
+        cache_key = f"snomed_dynamic_{diagnosis}"
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+        
+        result: Dict[str, float] = {}
+        
+        diagnosis_codes = DIAGNOSIS_SNOMED_CODES.get(diagnosis, [])
+        
+        # If no known SNOMED code, try searching by name
+        if not diagnosis_codes and self.umls_api_key:
+            diagnosis_codes = self._search_snomed_code(diagnosis)
+        
+        for code in diagnosis_codes:
+            try:
+                url = f"https://uts-ws.nlm.nih.gov/rest/content/current/source/SNOMEDCT_US/{code}/relations"
+                params = {"apiKey": self.umls_api_key}
+                
+                response = requests.get(url, params=params, timeout=10)
+                if response.status_code == 200:
+                    data = response.json()
+                    for rel in data.get("result", []):
+                        rel_type = rel.get("additionalRelationLabel", "")
+                        target_name = rel.get("relatedIdName", "").lower()
+                        
+                        if rel_type in ["has_finding", "associated_with", "may_cause",
+                                        "finding_site", "clinical_finding"]:
+                            # Convert natural name to snake_case finding name
+                            finding_name = self._normalize_finding_name(target_name)
+                            if finding_name:
+                                weight = {
+                                    "has_finding": 0.9,
+                                    "associated_with": 0.7,
+                                    "may_cause": 0.6,
+                                    "finding_site": 0.5,
+                                    "clinical_finding": 0.8,
+                                }.get(rel_type, 0.5)
+                                result[finding_name] = max(result.get(finding_name, 0), weight)
+            
+            except Exception as e:
+                logger.debug(f"SNOMED dynamic query failed for {code}: {e}")
+        
+        self.cache[cache_key] = result
+        self._save_cache()
+        return result
+    
+    def _query_radlex_dynamic(self, diagnosis: str) -> Dict[str, float]:
+        """
+        Query RadLex for ALL imaging findings, returning natural names.
+        """
+        cache_key = f"radlex_dynamic_{diagnosis}"
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+        
+        result: Dict[str, float] = {}
+        
+        try:
+            query = f"""
+            PREFIX rdfs: <http://www.w3.org/2000/01/rdf-schema#>
+            SELECT ?finding ?label WHERE {{
+                ?disease rdfs:label ?diseaseLabel .
+                FILTER(CONTAINS(LCASE(?diseaseLabel), "{diagnosis.replace('_', ' ')}"))
+                ?disease <http://radlex.org/has_imaging_finding> ?finding .
+                ?finding rdfs:label ?label .
+            }}
+            LIMIT 50
+            """
+            
+            url = "http://sparql.bioontology.org/sparql"
+            headers = {
+                "Accept": "application/json",
+                "Authorization": f"apikey token={self.bioportal_api_key}"
+            }
+            
+            response = requests.post(url, data={"query": query}, headers=headers, timeout=15)
+            if response.status_code == 200:
+                data = response.json()
+                for binding in data.get("results", {}).get("bindings", []):
+                    label = binding.get("label", {}).get("value", "").lower()
+                    finding_name = self._normalize_finding_name(label)
+                    if finding_name:
+                        result[finding_name] = max(result.get(finding_name, 0), 0.8)
+        
+        except Exception as e:
+            logger.debug(f"RadLex dynamic query failed for {diagnosis}: {e}")
+        
+        self.cache[cache_key] = result
+        self._save_cache()
+        return result
+    
+    def _search_snomed_code(self, diagnosis: str) -> List[str]:
+        """Search SNOMED-CT for a diagnosis code by name (for unknown diagnoses)."""
+        cache_key = f"snomed_search_{diagnosis}"
+        if cache_key in self.cache:
+            return self.cache[cache_key]
+        
+        codes: List[str] = []
+        try:
+            search_term = diagnosis.replace("_", " ")
+            url = "https://uts-ws.nlm.nih.gov/rest/search/current"
+            params = {
+                "apiKey": self.umls_api_key,
+                "string": search_term,
+                "sabs": "SNOMEDCT_US",
+                "returnIdType": "code",
+                "pageSize": 5,
+            }
+            
+            response = requests.get(url, params=params, timeout=10)
+            if response.status_code == 200:
+                data = response.json()
+                for result_item in data.get("result", {}).get("results", []):
+                    ui = result_item.get("ui", "")
+                    if ui and ui != "NONE":
+                        codes.append(ui)
+        
+        except Exception as e:
+            logger.debug(f"SNOMED search failed for {diagnosis}: {e}")
+        
+        self.cache[cache_key] = codes
+        self._save_cache()
+        return codes
+    
+    @staticmethod
+    def _normalize_finding_name(raw_name: str) -> Optional[str]:
+        """
+        Convert a raw SNOMED/RadLex finding name to a clean snake_case name.
+        
+        Examples:
+            'Pleural effusion (disorder)' → 'pleural_effusion'
+            'Ground glass opacity' → 'ground_glass_opacity'
+            'Calcification of lung' → 'calcification'
+        """
+        if not raw_name:
+            return None
+        
+        # Remove parenthetical qualifiers
+        import re
+        name = re.sub(r'\s*\([^)]*\)\s*', ' ', raw_name).strip()
+        
+        # Remove trailing preposition phrases that aren't meaningful
+        name = re.sub(r'\s+of\s+(the\s+)?(lung|chest|thorax|body).*$', '', name, flags=re.IGNORECASE)
+        
+        # Normalize to snake_case
+        name = name.lower().strip()
+        name = re.sub(r'[^a-z0-9\s]', '', name)
+        name = re.sub(r'\s+', '_', name)
+        
+        # Skip very short or empty names
+        if not name or len(name) < 3:
+            return None
+        
+        return name

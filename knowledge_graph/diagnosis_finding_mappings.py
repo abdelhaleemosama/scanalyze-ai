@@ -2,52 +2,61 @@
 Curated medical knowledge mappings from diagnoses to findings.
 Based on medical literature and clinical guidelines.
 
+IMPORTANT: These are CURATED FALLBACKS used when KG APIs are unavailable.
+The actual findings and diagnoses used by the system are discovered dynamically
+by the DataRegistry (see data_registry.py), which:
+  1. Scans data directories for all diagnoses
+  2. Queries SNOMED-CT / RadLex KGs for all associated findings
+  3. Builds the complete extensible registry at runtime
+
 Each diagnosis maps to findings with confidence scores [0, 1] indicating
 how frequently that finding appears with the diagnosis.
 """
 
 from typing import Dict, List
+import warnings
 
-# Target findings that the model will predict
-TARGET_FINDINGS: List[str] = [
-    "nodule",                          # 0
-    "mass",                            # 1
-    "ground_glass_opacity",            # 2
-    "consolidation",                   # 3
-    "pleural_effusion",                # 4
-    "lymphadenopathy",                 # 5
-    "cavitation",                      # 6
-    "calcification",                   # 7
-    "atelectasis",                     # 8
-    "bronchiectasis",                  # 9
-    "emphysema",                       # 10
-    "fibrosis",                        # 11
-    "honeycombing",                    # 12
-    "tree_in_bud",                     # 13
-    "air_bronchogram",                 # 14
-    "pneumothorax",                    # 15
-    "cardiomegaly",                    # 16
-    "pericardial_effusion",            # 17
-    "aortic_aneurysm",                 # 18
-    "pulmonary_embolism",              # 19
-    "interlobular_septal_thickening",  # 20
-    "centrilobular_nodules",           # 21
-    "peribronchial_thickening",        # 22
-    "mosaic_attenuation",              # 23
-    "air_trapping",                    # 24
-    "mediastinal_mass",                # 25
-    "hilar_enlargement",               # 26
-    "pleural_thickening",              # 27
-    "rib_fracture",                    # 28
-    "spine_lesion",                    # 29
+# ──────────────────────────────────────────────────────────────────────────────
+# DEPRECATED: These hardcoded lists exist ONLY as curated fallbacks.
+# Use DataRegistry for all runtime access to findings/diagnoses.
+# ──────────────────────────────────────────────────────────────────────────────
+
+# Curated fallback findings (used when KG APIs are unavailable)
+CURATED_FINDINGS: List[str] = [
+    "nodule",
+    "mass",
+    "ground_glass_opacity",
+    "consolidation",
+    "pleural_effusion",
+    "lymphadenopathy",
+    "cavitation",
+    "calcification",
+    "atelectasis",
+    "bronchiectasis",
+    "emphysema",
+    "fibrosis",
+    "honeycombing",
+    "tree_in_bud",
+    "air_bronchogram",
+    "pneumothorax",
+    "cardiomegaly",
+    "pericardial_effusion",
+    "aortic_aneurysm",
+    "pulmonary_embolism",
+    "interlobular_septal_thickening",
+    "centrilobular_nodules",
+    "peribronchial_thickening",
+    "mosaic_attenuation",
+    "air_trapping",
+    "mediastinal_mass",
+    "hilar_enlargement",
+    "pleural_thickening",
+    "rib_fracture",
+    "spine_lesion",
 ]
 
-# Index mappings for findings
-FINDING_TO_INDEX: Dict[str, int] = {f: i for i, f in enumerate(TARGET_FINDINGS)}
-INDEX_TO_FINDING: Dict[int, str] = {i: f for i, f in enumerate(TARGET_FINDINGS)}
-
-# Target diagnoses
-TARGET_DIAGNOSES: List[str] = [
+# Curated fallback diagnoses (used when no data dirs are provided)
+CURATED_DIAGNOSES: List[str] = [
     "lung_cancer",
     "adenocarcinoma",
     "squamous_cell_carcinoma",
@@ -65,13 +74,24 @@ TARGET_DIAGNOSES: List[str] = [
     "normal",
 ]
 
-# Index mappings for diagnoses
-DIAGNOSIS_TO_INDEX: Dict[str, int] = {d: i for i, d in enumerate(TARGET_DIAGNOSES)}
-INDEX_TO_DIAGNOSIS: Dict[int, str] = {i: d for i, d in enumerate(TARGET_DIAGNOSES)}
 
-# Comprehensive diagnosis-to-findings mapping with confidence scores
-# Scores are based on prevalence in medical literature
-DIAGNOSIS_TO_FINDINGS: Dict[str, Dict[str, float]] = {
+# ──────────────────────────────────────────────────────────────────────────────
+# BACKWARD COMPATIBILITY: Legacy names that redirect to curated fallbacks.
+# Importing code that still uses TARGET_FINDINGS / TARGET_DIAGNOSES will work
+# but should be migrated to use DataRegistry.
+# ──────────────────────────────────────────────────────────────────────────────
+
+TARGET_FINDINGS = CURATED_FINDINGS
+TARGET_DIAGNOSES = CURATED_DIAGNOSES
+FINDING_TO_INDEX: Dict[str, int] = {f: i for i, f in enumerate(CURATED_FINDINGS)}
+INDEX_TO_FINDING: Dict[int, str] = {i: f for i, f in enumerate(CURATED_FINDINGS)}
+DIAGNOSIS_TO_INDEX: Dict[str, int] = {d: i for i, d in enumerate(CURATED_DIAGNOSES)}
+INDEX_TO_DIAGNOSIS: Dict[int, str] = {i: d for i, d in enumerate(CURATED_DIAGNOSES)}
+
+# Curated diagnosis-to-findings mapping with confidence scores
+# Used as FALLBACK when KG APIs are unavailable.
+# Scores are based on prevalence in medical literature.
+CURATED_DIAGNOSIS_TO_FINDINGS: Dict[str, Dict[str, float]] = {
     # ==================== LUNG CANCERS ====================
     "lung_cancer": {
         "mass": 0.95,
@@ -199,6 +219,9 @@ DIAGNOSIS_TO_FINDINGS: Dict[str, Dict[str, float]] = {
     },
 }
 
+# Backward compatibility alias
+DIAGNOSIS_TO_FINDINGS = CURATED_DIAGNOSIS_TO_FINDINGS
+
 # SNOMED-CT codes for findings (for knowledge graph queries)
 FINDING_SNOMED_CODES: Dict[str, List[str]] = {
     "nodule": ["427359005"],
@@ -254,7 +277,7 @@ DIAGNOSIS_SNOMED_CODES: Dict[str, List[str]] = {
 
 
 def normalize_diagnosis_name(diagnosis: str) -> str:
-    """Normalize diagnosis name to match our vocabulary."""
+    """Normalize diagnosis name. Shared by legacy code and DataRegistry."""
     # Convert to lowercase and replace spaces/hyphens
     normalized = diagnosis.lower().strip()
     normalized = normalized.replace(" ", "_").replace("-", "_")
@@ -287,6 +310,9 @@ def normalize_diagnosis_name(diagnosis: str) -> str:
 
 
 def get_diagnosis_index(diagnosis: str) -> int:
-    """Get index for a diagnosis, returns index for 'other' if not found."""
+    """Get index for a diagnosis using curated fallback list.
+    
+    DEPRECATED: Use DataRegistry.get_diagnosis_index() instead for dynamic registries.
+    """
     normalized = normalize_diagnosis_name(diagnosis)
-    return DIAGNOSIS_TO_INDEX.get(normalized, len(TARGET_DIAGNOSES) - 1)
+    return DIAGNOSIS_TO_INDEX.get(normalized, len(CURATED_DIAGNOSES) - 1)
