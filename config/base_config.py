@@ -27,9 +27,11 @@ class DataConfig:
     # Radiomics
     radiomics_features_dim: int = 1500
     
-    # Labels
-    num_findings: int = 30
-    num_diagnoses: int = 15
+    # Labels — Set dynamically from DataRegistry at runtime.
+    # None means "will be populated from data + KG discovery".
+    # Explicit int values can be provided to override (e.g. from YAML config).
+    num_findings: Optional[int] = None
+    num_diagnoses: Optional[int] = None
 
 
 @dataclass

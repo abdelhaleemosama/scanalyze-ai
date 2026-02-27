@@ -38,7 +38,7 @@ class ReportGenerator(nn.Module):
     def __init__(
         self,
         feature_dim: int = 512,
-        num_diagnoses: int = 15,
+        num_diagnoses: int = 15,  # Pass explicitly from config/registry
         vocab_size: int = 30522,  # BERT vocab size
         d_model: int = 512,
         nhead: int = 8,

@@ -16,9 +16,9 @@ class DiagnosisReasoner(nn.Module):
     
     def __init__(
         self,
-        num_findings: int = 30,
+        num_findings: int = 30,  # Pass explicitly from config/registry
         hidden_dims: Optional[List[int]] = None,
-        num_diagnoses: int = 15,
+        num_diagnoses: int = 15,  # Pass explicitly from config/registry
         dropout: float = 0.3,
         use_finding_embeddings: bool = False,
     ):
@@ -148,10 +148,10 @@ class DiagnosisReasonerWithFeatures(nn.Module):
     
     def __init__(
         self,
-        num_findings: int = 30,
+        num_findings: int = 30,  # Pass explicitly from config/registry
         feature_dim: int = 512,
         hidden_dims: Optional[List[int]] = None,
-        num_diagnoses: int = 15,
+        num_diagnoses: int = 15,  # Pass explicitly from config/registry
         dropout: float = 0.3,
     ):
         super().__init__()

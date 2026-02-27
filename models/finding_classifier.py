@@ -17,7 +17,7 @@ class FindingClassifier(nn.Module):
         self,
         input_dim: int = 512,
         hidden_dims: Optional[List[int]] = None,
-        num_findings: int = 30,
+        num_findings: int = 30,  # Pass explicitly from config/registry
         dropout: float = 0.3,
     ):
         """
@@ -101,7 +101,7 @@ class AttentionFindingClassifier(nn.Module):
         self,
         input_dim: int = 512,
         hidden_dim: int = 256,
-        num_findings: int = 30,
+        num_findings: int = 30,  # Pass explicitly from config/registry
         num_heads: int = 4,
         dropout: float = 0.3,
     ):
