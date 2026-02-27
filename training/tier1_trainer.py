@@ -167,6 +167,10 @@ class Tier1Trainer(Trainer):
         if self.scaler:
             checkpoint['scaler_state_dict'] = self.scaler.state_dict()
         
+        # Save DataRegistry state if available
+        if hasattr(self, 'registry') and self.registry is not None:
+            checkpoint['registry_state'] = self.registry.to_dict()
+        
         path = self.checkpoint_dir / filename
         torch.save(checkpoint, path)
         logger.info(f"Saved Tier 1 checkpoint: {path}")

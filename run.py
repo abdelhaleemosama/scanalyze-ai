@@ -136,6 +136,7 @@ def run_tier1_training(args, config, logger):
     """Run Tier 1 training (diagnosis-only)."""
     from data import Tier1Dataset, get_train_transforms, get_val_transforms
     from knowledge_graph import SoftLabelGenerator
+    from knowledge_graph.data_registry import DataRegistry
     import torch.utils.data
     
     logger.info("Starting Tier 1 training...")
@@ -156,23 +157,49 @@ def run_tier1_training(args, config, logger):
     # Data directory
     data_dir = Path(args.preprocessed_dir or args.data_dir)
     
-    # Create soft label generator
-    soft_label_gen = SoftLabelGenerator()
+    # ---- Build DataRegistry: discover diagnoses from data, findings from KGs ----
+    registry_cache = Path(config.cache_dir) / 'data_registry.json'
+    if registry_cache.exists():
+        logger.info(f"Loading cached DataRegistry from {registry_cache}")
+        registry = DataRegistry.load(str(registry_cache))
+    else:
+        logger.info("Building DataRegistry from data + knowledge graphs...")
+        registry = DataRegistry()
+        registry.build_from_data(
+            tier1_data_dir=str(data_dir),
+            tier2_data_dir=config.tier2_data_dir,
+            use_online_apis=False,
+            kg_cache_path=str(Path(config.cache_dir) / 'kg_cache'),
+        )
+        # Save for reuse
+        registry.save(str(registry_cache))
+        logger.info(f"DataRegistry cached to {registry_cache}")
+    
+    logger.info(f"DataRegistry: {registry.num_findings} findings, {registry.num_diagnoses} diagnoses")
+    
+    # Populate config from registry
+    config.data.num_findings = registry.num_findings
+    config.data.num_diagnoses = registry.num_diagnoses
+    
+    # Create soft label generator using registry
+    soft_label_gen = SoftLabelGenerator(registry=registry)
     
     # Create transforms
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
     
-    # Create datasets
+    # Create datasets with registry
     train_dataset = Tier1Dataset(
         data_dir=str(data_dir / 'train'),
         soft_label_generator=soft_label_gen,
+        registry=registry,
         transform=train_transform,
     )
     
     val_dataset = Tier1Dataset(
         data_dir=str(data_dir / 'val'),
         soft_label_generator=soft_label_gen,
+        registry=registry,
         transform=val_transform,
     )
     
@@ -201,6 +228,9 @@ def run_tier1_training(args, config, logger):
         trainer = create_optimized_tier1_trainer(config, device=device)
     else:
         trainer = create_tier1_trainer(config, device=device)
+    
+    # Attach registry so it gets saved with checkpoints
+    trainer.registry = registry
     
     # Resume if specified
     if args.resume:
@@ -253,6 +283,7 @@ def run_tier2_training(args, config, logger):
     """Run Tier 2 training (with full labels and reports)."""
     from training import Tier2Trainer, create_tier2_trainer
     from data import Tier2Dataset, get_train_transforms, get_val_transforms
+    from knowledge_graph.data_registry import DataRegistry
     import torch.utils.data
     
     logger.info("Starting Tier 2 training...")
@@ -264,19 +295,43 @@ def run_tier2_training(args, config, logger):
     # Data directory
     data_dir = Path(args.preprocessed_dir or args.data_dir)
     
+    # ---- Load or build DataRegistry ----
+    registry_cache = Path(config.cache_dir) / 'data_registry.json'
+    if registry_cache.exists():
+        logger.info(f"Loading cached DataRegistry from {registry_cache}")
+        registry = DataRegistry.load(str(registry_cache))
+    else:
+        logger.info("Building DataRegistry from data + knowledge graphs...")
+        registry = DataRegistry()
+        registry.build_from_data(
+            tier1_data_dir=config.tier1_data_dir,
+            tier2_data_dir=str(data_dir),
+            use_online_apis=False,
+            kg_cache_path=str(Path(config.cache_dir) / 'kg_cache'),
+        )
+        registry.save(str(registry_cache))
+    
+    logger.info(f"DataRegistry: {registry.num_findings} findings, {registry.num_diagnoses} diagnoses")
+    
+    # Populate config from registry
+    config.data.num_findings = registry.num_findings
+    config.data.num_diagnoses = registry.num_diagnoses
+    
     # Create transforms
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
     
-    # Create datasets
+    # Create datasets with registry
     train_dataset = Tier2Dataset(
         data_dir=str(data_dir / 'train'),
         transform=train_transform,
+        registry=registry,
     )
     
     val_dataset = Tier2Dataset(
         data_dir=str(data_dir / 'val'),
         transform=val_transform,
+        registry=registry,
     )
     
     logger.info(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
@@ -312,6 +367,9 @@ def run_tier2_training(args, config, logger):
         tier1_checkpoint=tier1_checkpoint,
         device=device,
     )
+    
+    # Attach registry so it gets saved with checkpoints
+    trainer.registry = registry
     
     # Resume if specified
     if args.resume:

@@ -11,6 +11,7 @@ from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner, Repor
 from preprocessing import Preprocessor
 from data.tokenizer import ReportTokenizer
 from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
+from knowledge_graph.data_registry import DataRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +30,7 @@ class Predictor:
         report_generator: Optional[ReportGenerator] = None,
         preprocessor: Optional[Preprocessor] = None,
         tokenizer: Optional[ReportTokenizer] = None,
+        registry: Optional[DataRegistry] = None,
         device: str = 'cuda',
         finding_threshold: float = 0.5,
     ):
@@ -42,6 +44,7 @@ class Predictor:
             report_generator: Report generation model (optional)
             preprocessor: Data preprocessor (optional)
             tokenizer: Report tokenizer (optional)
+            registry: DataRegistry with dynamic findings/diagnoses (preferred)
             device: Device to use
             finding_threshold: Threshold for finding predictions
         """
@@ -60,9 +63,14 @@ class Predictor:
         # Tokenizer
         self.tokenizer = tokenizer
         
-        # Labels
-        self.finding_names = TARGET_FINDINGS
-        self.diagnosis_names = TARGET_DIAGNOSES
+        # Labels — prefer registry, fall back to legacy hardcoded lists
+        self.registry = registry
+        if registry is not None:
+            self.finding_names = registry.findings
+            self.diagnosis_names = registry.diagnoses
+        else:
+            self.finding_names = TARGET_FINDINGS
+            self.diagnosis_names = TARGET_DIAGNOSES
     
     @torch.no_grad()
     def predict(
@@ -220,6 +228,22 @@ def load_model_for_inference(
     Returns:
         Configured Predictor
     """
+    # Load checkpoint first to get registry if available
+    checkpoint = torch.load(checkpoint_path, map_location=device)
+    
+    # Restore DataRegistry if saved in checkpoint
+    registry = None
+    if 'registry_state' in checkpoint:
+        registry = DataRegistry.from_dict(checkpoint['registry_state'])
+        num_findings = registry.num_findings
+        num_diagnoses = registry.num_diagnoses
+        logger.info(f"Loaded DataRegistry from checkpoint: {num_findings} findings, {num_diagnoses} diagnoses")
+    else:
+        # Fall back to config values or legacy defaults
+        num_findings = config.data.num_findings or 30
+        num_diagnoses = config.data.num_diagnoses or 15
+        logger.info(f"No registry in checkpoint, using config: {num_findings} findings, {num_diagnoses} diagnoses")
+    
     # Create models
     feature_extractor = FeatureExtractor(
         backbone=config.model.backbone,
@@ -235,14 +259,14 @@ def load_model_for_inference(
     finding_classifier = FindingClassifier(
         input_dim=config.model.fused_feature_dim,
         hidden_dims=config.model.finding_hidden_dims,
-        num_findings=config.data.num_findings,
+        num_findings=num_findings,
         dropout=0.0,
     )
     
     diagnosis_reasoner = DiagnosisReasoner(
-        num_findings=config.data.num_findings,
+        num_findings=num_findings,
         hidden_dims=config.model.diagnosis_hidden_dims,
-        num_diagnoses=config.data.num_diagnoses,
+        num_diagnoses=num_diagnoses,
         dropout=0.0,
     )
     
@@ -250,7 +274,7 @@ def load_model_for_inference(
     if include_report_generator:
         report_generator = ReportGenerator(
             feature_dim=config.model.fused_feature_dim,
-            num_diagnoses=config.data.num_diagnoses,
+            num_diagnoses=num_diagnoses,
             vocab_size=config.model.vocab_size,
             d_model=config.model.decoder_dim,
             nhead=config.model.decoder_heads,
@@ -260,9 +284,7 @@ def load_model_for_inference(
             max_length=config.model.max_report_length,
         )
     
-    # Load checkpoint
-    checkpoint = torch.load(checkpoint_path, map_location=device)
-    
+    # Load model weights
     feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
     finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
     diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
@@ -285,5 +307,6 @@ def load_model_for_inference(
         report_generator=report_generator,
         preprocessor=preprocessor,
         tokenizer=tokenizer,
+        registry=registry,
         device=device,
     )

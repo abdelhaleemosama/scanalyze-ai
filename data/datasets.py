@@ -4,7 +4,7 @@ import numpy as np
 import torch
 from torch.utils.data import Dataset
 from pathlib import Path
-from typing import Dict, Optional, List, Callable, Tuple
+from typing import Dict, Optional, List, Callable, Tuple, TYPE_CHECKING
 import json
 import logging
 
@@ -12,8 +12,10 @@ from knowledge_graph.soft_label_generator import SoftLabelGenerator, HardLabelEx
 from knowledge_graph.diagnosis_finding_mappings import (
     normalize_diagnosis_name,
     get_diagnosis_index,
-    TARGET_DIAGNOSES,
 )
+
+if TYPE_CHECKING:
+    from knowledge_graph.data_registry import DataRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -43,6 +45,7 @@ class Tier1Dataset(Dataset):
         split: str = 'train',
         transform: Optional[Callable] = None,
         soft_label_generator: Optional[SoftLabelGenerator] = None,
+        registry: Optional['DataRegistry'] = None,
         split_ratio: Tuple[float, float, float] = (0.7, 0.15, 0.15),
         seed: int = 42,
     ):
@@ -54,13 +57,23 @@ class Tier1Dataset(Dataset):
             split: 'train', 'val', or 'test'
             transform: Optional data augmentation transform
             soft_label_generator: Generator for soft finding labels
+            registry: DataRegistry instance (preferred). If provided and soft_label_generator
+                      is not given, creates a registry-aware SoftLabelGenerator.
             split_ratio: (train, val, test) split ratios
             seed: Random seed for splitting
         """
         self.data_dir = Path(data_dir)
         self.split = split
         self.transform = transform
-        self.soft_label_gen = soft_label_generator or SoftLabelGenerator()
+        self.registry = registry
+        
+        # Build soft label generator: use provided, or create from registry, or legacy
+        if soft_label_generator is not None:
+            self.soft_label_gen = soft_label_generator
+        elif registry is not None:
+            self.soft_label_gen = SoftLabelGenerator(registry=registry)
+        else:
+            self.soft_label_gen = SoftLabelGenerator()
         
         # Find all samples
         self.samples = self._find_samples()
@@ -155,8 +168,11 @@ class Tier1Dataset(Dataset):
             sample['diagnosis']
         )
         
-        # Get diagnosis label
-        diagnosis_label = get_diagnosis_index(sample['diagnosis'])
+        # Get diagnosis label — prefer registry, fall back to legacy
+        if self.registry is not None:
+            diagnosis_label = self.registry.get_diagnosis_index(sample['diagnosis'])
+        else:
+            diagnosis_label = get_diagnosis_index(sample['diagnosis'])
         
         return {
             'lung_window': torch.from_numpy(lung_window).unsqueeze(0),  # (1, D, H, W)
@@ -204,6 +220,7 @@ class Tier2Dataset(Dataset):
         transform: Optional[Callable] = None,
         tokenizer = None,
         max_report_length: int = 512,
+        registry: Optional['DataRegistry'] = None,
         split_ratio: Tuple[float, float, float] = (0.7, 0.15, 0.15),
         seed: int = 42,
     ):
@@ -216,6 +233,7 @@ class Tier2Dataset(Dataset):
             transform: Optional data augmentation
             tokenizer: Tokenizer for reports
             max_report_length: Maximum report token length
+            registry: DataRegistry instance (preferred)
             split_ratio: Train/val/test split ratios
             seed: Random seed
         """
@@ -224,11 +242,12 @@ class Tier2Dataset(Dataset):
         self.transform = transform
         self.tokenizer = tokenizer
         self.max_report_length = max_report_length
+        self.registry = registry
         
         self.preprocessed_dir = self.data_dir / "preprocessed"
         self.reports_dir = self.data_dir / "reports"
         
-        self.hard_label_extractor = HardLabelExtractor()
+        self.hard_label_extractor = HardLabelExtractor(registry=registry)
         
         # Find samples
         self.samples = self._find_samples()
@@ -300,8 +319,11 @@ class Tier2Dataset(Dataset):
         finding_labels = self.hard_label_extractor.extract_labels(sample['findings'])
         finding_weights = np.ones_like(finding_labels)  # Full confidence for hard labels
         
-        # Get diagnosis label
-        diagnosis_label = get_diagnosis_index(sample['diagnosis'])
+        # Get diagnosis label — prefer registry, fall back to legacy
+        if self.registry is not None:
+            diagnosis_label = self.registry.get_diagnosis_index(sample['diagnosis'])
+        else:
+            diagnosis_label = get_diagnosis_index(sample['diagnosis'])
         
         # Tokenize report
         if self.tokenizer:
@@ -384,6 +406,7 @@ def create_data_loaders(
     tier: int,
     soft_label_generator: Optional[SoftLabelGenerator] = None,
     tokenizer = None,
+    registry: Optional['DataRegistry'] = None,
 ) -> Tuple[torch.utils.data.DataLoader, torch.utils.data.DataLoader, torch.utils.data.DataLoader]:
     """
     Create train, validation, and test data loaders.
@@ -393,6 +416,7 @@ def create_data_loaders(
         tier: 1 or 2
         soft_label_generator: For Tier 1
         tokenizer: For Tier 2
+        registry: DataRegistry instance (preferred)
         
     Returns:
         train_loader, val_loader, test_loader
@@ -405,12 +429,16 @@ def create_data_loaders(
     if tier == 1:
         data_dir = config.tier1_data_dir
         DatasetClass = Tier1Dataset
-        extra_kwargs = {'soft_label_generator': soft_label_generator}
+        extra_kwargs = {'soft_label_generator': soft_label_generator, 'registry': registry}
         batch_size = config.tier1.batch_size
     else:
         data_dir = config.tier2_data_dir
         DatasetClass = Tier2Dataset
-        extra_kwargs = {'tokenizer': tokenizer, 'max_report_length': config.model.max_report_length}
+        extra_kwargs = {
+            'tokenizer': tokenizer,
+            'max_report_length': config.model.max_report_length,
+            'registry': registry,
+        }
         batch_size = config.tier2.batch_size
     
     train_dataset = DatasetClass(

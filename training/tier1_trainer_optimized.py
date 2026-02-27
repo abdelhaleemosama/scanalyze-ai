@@ -467,6 +467,10 @@ class OptimizedTier1Trainer(OptimizedTrainer):
         if self.curriculum:
             checkpoint['curriculum_state_dict'] = self.curriculum.state_dict()
         
+        # Save DataRegistry state if available
+        if hasattr(self, 'registry') and self.registry is not None:
+            checkpoint['registry_state'] = self.registry.to_dict()
+        
         # Save numpy RNG
         try:
             import numpy as np
