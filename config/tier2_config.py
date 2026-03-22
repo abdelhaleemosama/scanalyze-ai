@@ -31,20 +31,35 @@ def get_tier2_config(**overrides) -> BaseConfig:
 
 
 def get_tier2_kaggle_config(**overrides) -> BaseConfig:
-    """Get Tier 2 configuration optimized for Kaggle."""
+    """
+    Get Tier 2 configuration optimized for Kaggle dual T4 (2×16GB VRAM).
+
+    Tier 2 is heavier (report generator adds memory). batch_size=4 is safe
+    with mixed precision on dual T4s. Report generator LR is higher than
+    the fine-tuning LR to allow the decoder to learn faster.
+    """
     config = get_tier2_config(**overrides)
-    
+
     config.cloud_env = 'kaggle'
-    config.tier2.batch_size = 1  # Very limited for report generation
-    config.tier2.num_workers = 2
     config.mixed_precision = True
-    
+    config.compile_model = False
+
+    config.tier2.batch_size = 4
+    config.tier2.num_workers = 4
+    config.tier2.pin_memory = True
+
     # Kaggle paths
     config.output_dir = '/kaggle/working/output'
-    config.checkpoint_dir = '/kaggle/working/checkpoints'
-    config.log_dir = '/kaggle/working/logs'
-    config.cache_dir = '/kaggle/working/cache'
-    
+    config.checkpoint_dir = '/kaggle/working/output/checkpoints'
+    config.log_dir = '/kaggle/working/output/logs'
+    config.cache_dir = '/kaggle/working/output/cache'
+
+    for key, value in overrides.items():
+        for obj in [config, config.tier2, config.data, config.model]:
+            if hasattr(obj, key):
+                setattr(obj, key, value)
+                break
+
     return config
 
 

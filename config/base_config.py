@@ -166,6 +166,10 @@ class BaseConfig:
     # Cloud environment
     cloud_env: Optional[str] = None  # 'kaggle', 'aws', 'gcp', None
     
+    # Small dataset mode: use Tier 2 data for Tier 1 pretraining too
+    # Automatically set when only one data directory is provided
+    small_dataset_mode: bool = False
+    
     def __post_init__(self):
         """Create directories and resolve paths."""
         for dir_attr in ['output_dir', 'checkpoint_dir', 'log_dir', 'cache_dir']:
@@ -233,6 +237,7 @@ class BaseConfig:
             'wandb_project': self.wandb_project,
             'wandb_entity': self.wandb_entity,
             'cloud_env': self.cloud_env,
+            'small_dataset_mode': self.small_dataset_mode,
         }
     
     def get_device(self) -> str:
