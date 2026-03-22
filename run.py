@@ -4,19 +4,35 @@ Main entry point for the CT Scan Analysis Pipeline.
 
 Usage:
     # Full pipeline (preprocessing + Tier 1 + Tier 2)
-    python run.py --mode full --data_dir /path/to/data
-    
+    python run.py --mode full --data_dir /path/to/anonymized
+
     # Preprocessing only
-    python run.py --mode preprocess --data_dir /path/to/data
-    
-    # Tier 1 training (diagnosis-only)
-    python run.py --mode tier1 --data_dir /path/to/preprocessed_data
-    
-    # Tier 2 training (with reports)
-    python run.py --mode tier2 --data_dir /path/to/preprocessed_data --tier1_checkpoint /path/to/checkpoint.pth
-    
+    python run.py --mode preprocess --data_dir /path/to/anonymized --output_dir ./output
+
+    # Tier 1 training (small dataset mode — reuses Tier 2 data)
+    python run.py --mode tier1 --tier2_data ./output --output_dir ./output
+
+    # Tier 2 training
+    python run.py --mode tier2 --tier2_data ./output --output_dir ./output
+
     # Inference
     python run.py --mode inference --checkpoint /path/to/checkpoint.pth --input /path/to/dicom_dir
+
+Data directory structure expected (anonymized/):
+    anonymized/
+    ├── scans/
+    │   ├── patient_1/   ← DICOM files (IMG-0001-00001.dcm ...)
+    │   ├── patient_2/
+    │   └── ...
+    └── reports/
+        ├── patient_1.txt   ← JSON inside .txt
+        ├── patient_2.txt
+        └── ...
+
+After preprocessing, output_dir/ will contain:
+    output/
+    ├── preprocessed/   ← .npz files (one per patient)
+    └── reports/        ← enriched .json files (one per patient)
 """
 
 import argparse
@@ -25,79 +41,67 @@ from pathlib import Path
 import torch
 import logging
 import yaml
-from datetime import datetime
 
-# Setup path
 sys.path.insert(0, str(Path(__file__).parent))
 
 from config import get_tier1_config, get_tier2_config
-from utils import setup_logger, get_logger
+from utils import setup_logger
 from utils.checkpoint import CheckpointManager
 
 
 def parse_args():
-    """Parse command line arguments."""
     parser = argparse.ArgumentParser(
-        description='CT Scan Analysis Pipeline',
+        description="CT Scan Analysis Pipeline",
         formatter_class=argparse.RawDescriptionHelpFormatter,
-        epilog=__doc__
+        epilog=__doc__,
     )
-    
-    # Mode selection
     parser.add_argument(
-        '--mode',
-        type=str,
-        required=True,
-        choices=['full', 'preprocess', 'tier1', 'tier2', 'inference', 'evaluate'],
-        help='Pipeline mode to run'
+        "--mode", required=True,
+        choices=["full", "preprocess", "tier1", "tier2", "inference", "evaluate"],
     )
-    
     # Data paths
-    parser.add_argument('--data_dir', type=str, help='Input data directory')
-    parser.add_argument('--output_dir', type=str, default='./output', help='Output directory')
-    parser.add_argument('--preprocessed_dir', type=str, help='Preprocessed data directory')
-    
+    parser.add_argument("--data_dir", type=str, help="Raw data root (anonymized/)")
+    parser.add_argument("--tier1_data", type=str, help="Tier 1 preprocessed dir (diagnosis-named subfolders or flat NPZ)")
+    parser.add_argument("--tier2_data", type=str, help="Tier 2 output dir (contains preprocessed/ and reports/)")
+    parser.add_argument("--output_dir", type=str, default="./output")
+    parser.add_argument("--preprocessed_dir", type=str)
     # Model paths
-    parser.add_argument('--tier1_checkpoint', type=str, help='Tier 1 checkpoint for Tier 2 training')
-    parser.add_argument('--checkpoint', type=str, help='Checkpoint for inference/evaluation')
-    
-    # Input for inference
-    parser.add_argument('--input', type=str, help='Input DICOM directory for inference')
-    
+    parser.add_argument("--tier1_checkpoint", type=str)
+    parser.add_argument("--checkpoint", type=str)
+    parser.add_argument("--input", type=str, help="DICOM dir for inference")
     # Config
-    parser.add_argument('--config', type=str, help='Path to config YAML file')
-    parser.add_argument('--platform', type=str, default='local', choices=['local', 'kaggle', 'aws'],
-                        help='Platform configuration')
-    
-    # Training parameters (override config)
-    parser.add_argument('--epochs', type=int, help='Number of training epochs')
-    parser.add_argument('--batch_size', type=int, help='Batch size')
-    parser.add_argument('--lr', type=float, help='Learning rate')
-    
+    parser.add_argument("--config", type=str)
+    parser.add_argument("--platform", type=str, default="local", choices=["local", "kaggle", "aws"])
+    # Training overrides
+    parser.add_argument("--epochs", type=int)
+    parser.add_argument("--batch_size", type=int)
+    parser.add_argument("--lr", type=float)
     # Hardware
-    parser.add_argument('--device', type=str, default='cuda', help='Device (cuda/cpu)')
-    parser.add_argument('--num_workers', type=int, default=4, help='Number of data loader workers')
-    parser.add_argument('--mixed_precision', action='store_true', help='Use mixed precision training')
-    
-    # Optimization flags
-    parser.add_argument('--no-optimized', dest='optimized', action='store_false',
-                        help='Use standard (non-optimized) trainer')
-    parser.add_argument('--no-amp', action='store_true', help='Disable mixed precision')
-    parser.add_argument('--accumulation', type=int, default=1, help='Gradient accumulation steps')
-    
+    parser.add_argument("--device", type=str, default="auto")
+    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--mixed_precision", action="store_true")
+    # Optimization
+    parser.add_argument("--no-optimized", dest="optimized", action="store_false")
+    parser.add_argument("--accumulation", type=int, default=1)
+    # Knowledge graph / online APIs
+    parser.add_argument("--use_online_apis", action="store_true",
+                        help="Query HPO (ontology.jax.org) and Monarch Initiative (api.monarchinitiative.org) "
+                             "for richer KG mappings. Both are free, no API key required. "
+                             "Optionally also queries SNOMED-CT and RadLex if keys are provided.")
+    parser.add_argument("--umls_api_key", type=str, default=None,
+                        help="Optional UMLS API key for SNOMED-CT (not required — HPO+Monarch are used by default)")
+    parser.add_argument("--bioportal_api_key", type=str, default=None,
+                        help="Optional BioPortal API key for RadLex (not required — HPO+Monarch are used by default)")
     # Misc
-    parser.add_argument('--resume', type=str, help='Resume training from checkpoint')
-    parser.add_argument('--seed', type=int, default=42, help='Random seed')
-    parser.add_argument('--verbose', action='store_true', help='Verbose logging')
-    
+    parser.add_argument("--resume", type=str)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--verbose", action="store_true")
     return parser.parse_args()
 
 
 def set_seed(seed: int):
-    """Set random seeds for reproducibility."""
     import random
     import numpy as np
-    
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
@@ -107,445 +111,528 @@ def set_seed(seed: int):
         torch.backends.cudnn.benchmark = False
 
 
+def _resolve_device(device_arg: str) -> str:
+    if device_arg != "auto":
+        return device_arg
+    if torch.cuda.is_available():
+        return "cuda"
+    try:
+        if torch.backends.mps.is_available():
+            return "mps"
+    except AttributeError:
+        pass
+    return "cpu"
+
+
+def _wrap_multi_gpu(model, device: str):
+    """Wrap model in DataParallel if multiple GPUs are available."""
+    if device == "cuda" and torch.cuda.device_count() > 1:
+        n = torch.cuda.device_count()
+        logger_tmp = logging.getLogger("ct_analysis")
+        logger_tmp.info(f"Using DataParallel across {n} GPUs")
+        return torch.nn.DataParallel(model)
+    return model
+
+
+# ── Preprocessing ──────────────────────────────────────────────────────────────
+
 def run_preprocessing(args, config, logger):
-    """Run data preprocessing."""
-    from preprocessing import preprocess_dataset, Preprocessor
-    
-    logger.info("Starting preprocessing...")
-    
+    """
+    Full preprocessing pipeline for the anonymized/ directory structure:
+      1. Convert .txt reports → .json (check_and_convert_reports)
+      2. For each patient: preprocess DICOM → .npz, enrich report with NLP parser
+      3. Save enriched reports to output_dir/reports/
+
+    Returns the output_dir Path (which has preprocessed/ and reports/ subdirs).
+    """
+    from preprocessing import Preprocessor
+    from data.report_converter import check_and_convert_reports
+    from data.report_nlp_parser import ReportNLPParser
+
     data_dir = Path(args.data_dir)
-    output_dir = Path(args.output_dir) / 'preprocessed'
-    output_dir.mkdir(parents=True, exist_ok=True)
-    
-    # Preprocess dataset
-    results = preprocess_dataset(
-        data_dir=str(data_dir),
-        output_dir=str(output_dir),
-        dataset_type="tier1",
-        target_shape=config.data.target_shape,
-        num_workers=args.num_workers,
+    scans_dir = data_dir / "scans"
+    raw_reports_dir = data_dir / "reports"
+
+    output_dir = Path(args.output_dir)
+    preprocessed_out = output_dir / "preprocessed"
+    reports_out = output_dir / "reports"
+    preprocessed_out.mkdir(parents=True, exist_ok=True)
+    reports_out.mkdir(parents=True, exist_ok=True)
+
+    logger.info(f"Preprocessing data from: {data_dir}")
+
+    # Step 1: Convert .txt reports → .json in output reports dir
+    logger.info("Step 1: Converting .txt reports to .json ...")
+    converted = check_and_convert_reports(
+        reports_dir=str(raw_reports_dir),
+        output_dir=str(reports_out),
     )
-    
-    logger.info(f"Preprocessing complete. {results['success']}/{results['total']} cases successful.")
-    logger.info(f"Output saved to: {output_dir}")
-    
+    logger.info(f"  Converted {converted} report(s)")
+
+    # Step 2: Load NLP parser (RadBERT) for report enrichment
+    logger.info("Step 2: Loading RadBERT NLP parser ...")
+    try:
+        nlp_parser = ReportNLPParser(device="auto")
+    except Exception as e:
+        logger.warning(f"  NLP parser failed to load ({e}). Reports will have empty labels.")
+        nlp_parser = None
+
+    # Step 3: Preprocess each patient scan + enrich report
+    logger.info("Step 3: Preprocessing DICOM scans and enriching reports ...")
+    preprocessor = Preprocessor(
+        target_spacing=tuple(config.data.target_spacing),
+        target_shape=(
+            config.data.num_slices,
+            config.data.slice_height,
+            config.data.slice_width,
+        ),
+        radiomics_dim=config.data.radiomics_features_dim,
+        extract_radiomics=True,
+        report_parser=nlp_parser,
+    )
+
+    patient_dirs = sorted([d for d in scans_dir.iterdir() if d.is_dir()])
+    if not patient_dirs:
+        raise ValueError(f"No patient directories found in {scans_dir}")
+
+    success, failed = 0, 0
+    for patient_dir in patient_dirs:
+        case_id = patient_dir.name  # e.g. "patient_1"
+        npz_out = preprocessed_out / f"{case_id}.npz"
+        report_json_out = reports_out / f"{case_id}.json"
+
+        # Skip if already done
+        if npz_out.exists() and report_json_out.exists():
+            logger.info(f"  Skipping {case_id} (already preprocessed)")
+            success += 1
+            continue
+
+        # Find the corresponding report (already converted to .json in reports_out)
+        report_path = report_json_out if report_json_out.exists() else None
+        if report_path is None:
+            # Try raw .txt as fallback
+            raw_txt = raw_reports_dir / f"{case_id}.txt"
+            report_path = raw_txt if raw_txt.exists() else None
+
+        try:
+            if report_path is not None:
+                preprocessor.preprocess_and_save_with_report(
+                    dicom_dir=patient_dir,
+                    report_path=report_path,
+                    output_npz_path=npz_out,
+                    output_report_json_path=report_json_out,
+                )
+            else:
+                logger.warning(f"  No report found for {case_id} — preprocessing scan only")
+                preprocessor.preprocess_and_save(patient_dir, npz_out)
+            success += 1
+            logger.info(f"  [{success}/{len(patient_dirs)}] {case_id} done")
+        except Exception as e:
+            failed += 1
+            logger.error(f"  Failed {case_id}: {e}")
+
+    logger.info(f"Preprocessing complete: {success} success, {failed} failed")
+    logger.info(f"Output: {output_dir}")
     return output_dir
 
 
-def run_tier1_training(args, config, logger):
-    """Run Tier 1 training (diagnosis-only)."""
-    from data import Tier1Dataset, get_train_transforms, get_val_transforms
-    from knowledge_graph import SoftLabelGenerator
+# ── Registry build (shared by Tier 1 and Tier 2) ──────────────────────────────
+
+def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
+    """Build DataRegistry from Tier 2 reports, or load from cache."""
     from knowledge_graph.data_registry import DataRegistry
-    import torch.utils.data
-    
-    logger.info("Starting Tier 1 training...")
-    
-    # Setup device
-    device = args.device if torch.cuda.is_available() else 'cpu'
-    logger.info(f"Using device: {device}")
-    
-    # Choose optimized or standard trainer
-    use_optimized = getattr(args, 'optimized', True)
-    if use_optimized:
-        from training import create_optimized_tier1_trainer
-        logger.info("Using OPTIMIZED trainer (AMP, EMA, Adaptive Curriculum)")
-    else:
-        from training import create_tier1_trainer
-        logger.info("Using standard trainer")
-    
-    # Data directory
-    data_dir = Path(args.preprocessed_dir or args.data_dir)
-    
-    # ---- Build DataRegistry: discover diagnoses from data, findings from KGs ----
-    registry_cache = Path(config.cache_dir) / 'data_registry.json'
+    import os
+
+    registry_cache = Path(config.cache_dir) / "data_registry.json"
     if registry_cache.exists():
         logger.info(f"Loading cached DataRegistry from {registry_cache}")
         registry = DataRegistry.load(str(registry_cache))
     else:
-        logger.info("Building DataRegistry from data + knowledge graphs...")
+        # Resolve API keys: CLI args > env vars (handled inside MedicalKnowledgeGraph)
+        use_online = getattr(args, "use_online_apis", False) if args else False
+        umls_key = getattr(args, "umls_api_key", None) if args else None
+        bioportal_key = getattr(args, "bioportal_api_key", None) if args else None
+
+        # Fall back to env vars if not passed via CLI
+        umls_key = umls_key or os.getenv("UMLS_API_KEY")
+        bioportal_key = bioportal_key or os.getenv("BIOPORTAL_API_KEY")
+
+        if use_online:
+            logger.info("Online KG APIs enabled: HPO (ontology.jax.org) + Monarch (api.monarchinitiative.org) — no key required")
+            if umls_key:
+                logger.info("  + SNOMED-CT via UMLS (key provided)")
+            if bioportal_key:
+                logger.info("  + RadLex via BioPortal (key provided)")
+
+        logger.info(
+            f"Building DataRegistry (online_apis={use_online}, "
+            f"umls={'set' if umls_key else 'not set'}, "
+            f"bioportal={'set' if bioportal_key else 'not set'}) ..."
+        )
         registry = DataRegistry()
         registry.build_from_data(
-            tier1_data_dir=str(data_dir),
-            tier2_data_dir=config.tier2_data_dir,
-            use_online_apis=False,
-            kg_cache_path=str(Path(config.cache_dir) / 'kg_cache'),
+            tier1_data_dir=None,
+            tier2_data_dir=tier2_data_dir,
+            use_online_apis=use_online,
+            umls_api_key=umls_key,
+            bioportal_api_key=bioportal_key,
+            kg_cache_path=str(Path(config.cache_dir) / "kg_cache"),
         )
-        # Save for reuse
         registry.save(str(registry_cache))
         logger.info(f"DataRegistry cached to {registry_cache}")
-    
-    logger.info(f"DataRegistry: {registry.num_findings} findings, {registry.num_diagnoses} diagnoses")
-    
-    # Populate config from registry
+
+    logger.info(
+        f"DataRegistry: {registry.num_findings} findings, {registry.num_diagnoses} diagnoses"
+    )
+    return registry
+
+
+# ── Tier 1 training ────────────────────────────────────────────────────────────
+
+def run_tier1_training(args, config, logger):
+    from data import Tier1Dataset
+    from data.augmentation import get_train_transforms, get_val_transforms
+    from knowledge_graph import SoftLabelGenerator
+    import torch.utils.data
+
+    logger.info("Starting Tier 1 training ...")
+    device = _resolve_device(args.device)
+    logger.info(f"Device: {device}")
+
+    use_optimized = getattr(args, "optimized", True)
+
+    # ── Resolve data directory ────────────────────────────────────────────────
+    tier1_data = getattr(args, "tier1_data", None)
+    tier2_data = getattr(args, "tier2_data", None) or args.output_dir
+
+    if tier1_data:
+        data_dir = Path(tier1_data)
+        reports_dir = None
+    else:
+        # Small dataset mode: flat NPZ files in output/preprocessed/, reports in output/reports/
+        data_dir = Path(tier2_data) / "preprocessed"
+        reports_dir = Path(tier2_data) / "reports"
+        config.small_dataset_mode = True
+        logger.info("Small dataset mode: Tier 1 reuses Tier 2 preprocessed data")
+
+    # ── Build registry ────────────────────────────────────────────────────────
+    registry = _build_or_load_registry(config, tier2_data, logger, args=args)
+
+    # Populate config dimensions from registry
     config.data.num_findings = registry.num_findings
     config.data.num_diagnoses = registry.num_diagnoses
-    
-    # Create soft label generator using registry
+
+    if config.data.num_findings == 0 or config.data.num_diagnoses == 0:
+        raise RuntimeError(
+            "DataRegistry has 0 findings or 0 diagnoses. "
+            "Run preprocessing first so reports have NLP-extracted labels."
+        )
+
     soft_label_gen = SoftLabelGenerator(registry=registry)
-    
-    # Create transforms
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
-    
-    # Create datasets with registry
+
+    dataset_kwargs = dict(
+        soft_label_generator=soft_label_gen,
+        registry=registry,
+        reports_dir=str(reports_dir) if reports_dir else None,
+    )
+
     train_dataset = Tier1Dataset(
-        data_dir=str(data_dir / 'train'),
-        soft_label_generator=soft_label_gen,
-        registry=registry,
-        transform=train_transform,
+        data_dir=str(data_dir), split="train", transform=train_transform, **dataset_kwargs
     )
-    
     val_dataset = Tier1Dataset(
-        data_dir=str(data_dir / 'val'),
-        soft_label_generator=soft_label_gen,
-        registry=registry,
-        transform=val_transform,
+        data_dir=str(data_dir), split="val", transform=val_transform, **dataset_kwargs
     )
-    
-    logger.info(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
-    
-    # Create data loaders
+    logger.info(f"Train: {len(train_dataset)} samples, Val: {len(val_dataset)} samples")
+
+    if len(train_dataset) == 0:
+        raise RuntimeError(
+            f"No training samples found in {data_dir}. "
+            "Check that preprocessing completed successfully."
+        )
+
     batch_size = args.batch_size or config.tier1.batch_size
     train_loader = torch.utils.data.DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        drop_last=True,
+        train_dataset, batch_size=batch_size, shuffle=True,
+        num_workers=args.num_workers, pin_memory=True,
+        drop_last=len(train_dataset) >= batch_size,
     )
     val_loader = torch.utils.data.DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        val_dataset, batch_size=batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=True,
     )
-    
-    # Create trainer (optimized or standard)
+
     if use_optimized:
+        from training import create_optimized_tier1_trainer
         trainer = create_optimized_tier1_trainer(config, device=device)
+        logger.info("Using OPTIMIZED trainer")
     else:
+        from training import create_tier1_trainer
         trainer = create_tier1_trainer(config, device=device)
-    
-    # Attach registry so it gets saved with checkpoints
+
     trainer.registry = registry
-    
-    # Resume if specified
+
     if args.resume:
         trainer.load_checkpoint(args.resume)
         logger.info(f"Resumed from: {args.resume}")
-    
-    # Train
+
     epochs = args.epochs or config.tier1.epochs
-    
-    # Use adaptive curriculum training if optimized
-    if use_optimized and hasattr(trainer, 'fit_with_curriculum'):
-        # Try to create separate tier1/tier2 loaders for curriculum
+
+    if use_optimized and hasattr(trainer, "fit_with_curriculum"):
         try:
-            tier1_loader = train_loader  # Diagnosis-only data
-            tier2_loader = train_loader  # Full label data (same for now)
-            history = trainer.fit_with_curriculum(
-                tier1_loader=tier1_loader,
-                tier2_loader=tier2_loader,
+            trainer.fit_with_curriculum(
+                tier1_loader=train_loader,
+                tier2_loader=train_loader,
                 val_loader=val_loader,
                 loss_fn=None,
                 epochs=epochs,
                 patience=config.tier1.patience,
             )
         except Exception as e:
-            logger.warning(f"Curriculum training failed, falling back to standard: {e}")
-            history = trainer.fit(
-                train_loader=train_loader,
-                val_loader=val_loader,
-                loss_fn=None,
-                epochs=epochs,
-                patience=config.tier1.patience,
+            logger.warning(f"Curriculum training failed ({e}), falling back to standard fit")
+            trainer.fit(
+                train_loader=train_loader, val_loader=val_loader,
+                loss_fn=None, epochs=epochs, patience=config.tier1.patience,
             )
     else:
-        history = trainer.fit(
-            train_loader=train_loader,
-            val_loader=val_loader,
-            loss_fn=None,
-            epochs=epochs,
-            patience=config.tier1.patience,
+        trainer.fit(
+            train_loader=train_loader, val_loader=val_loader,
+            loss_fn=None, epochs=epochs, patience=config.tier1.patience,
         )
-    
-    logger.info("Tier 1 training complete!")
-    logger.info(f"Best validation loss: {trainer.best_val_loss:.4f}")
-    
-    # Save final model path
-    return trainer.checkpoint_dir / 'best.pth'
 
+    logger.info(f"Tier 1 complete. Best val loss: {trainer.best_val_loss:.4f}")
+    return trainer.checkpoint_dir / "best.pth"
+
+
+# ── Tier 2 training ────────────────────────────────────────────────────────────
 
 def run_tier2_training(args, config, logger):
-    """Run Tier 2 training (with full labels and reports)."""
-    from training import Tier2Trainer, create_tier2_trainer
-    from data import Tier2Dataset, get_train_transforms, get_val_transforms
-    from knowledge_graph.data_registry import DataRegistry
+    from data import Tier2Dataset
+    from data.augmentation import get_train_transforms, get_val_transforms
     import torch.utils.data
-    
-    logger.info("Starting Tier 2 training...")
-    
-    # Setup device
-    device = args.device if torch.cuda.is_available() else 'cpu'
-    logger.info(f"Using device: {device}")
-    
-    # Data directory
-    data_dir = Path(args.preprocessed_dir or args.data_dir)
-    
-    # ---- Load or build DataRegistry ----
-    registry_cache = Path(config.cache_dir) / 'data_registry.json'
-    if registry_cache.exists():
-        logger.info(f"Loading cached DataRegistry from {registry_cache}")
-        registry = DataRegistry.load(str(registry_cache))
-    else:
-        logger.info("Building DataRegistry from data + knowledge graphs...")
-        registry = DataRegistry()
-        registry.build_from_data(
-            tier1_data_dir=config.tier1_data_dir,
-            tier2_data_dir=str(data_dir),
-            use_online_apis=False,
-            kg_cache_path=str(Path(config.cache_dir) / 'kg_cache'),
-        )
-        registry.save(str(registry_cache))
-    
-    logger.info(f"DataRegistry: {registry.num_findings} findings, {registry.num_diagnoses} diagnoses")
-    
-    # Populate config from registry
+
+    logger.info("Starting Tier 2 training ...")
+    device = _resolve_device(args.device)
+    logger.info(f"Device: {device}")
+
+    # Tier 2 data dir: contains preprocessed/ and reports/ subdirs
+    tier2_data = getattr(args, "tier2_data", None) or args.output_dir
+    data_dir = Path(tier2_data)
+
+    # ── Build registry ────────────────────────────────────────────────────────
+    registry = _build_or_load_registry(config, tier2_data, logger, args=args)
     config.data.num_findings = registry.num_findings
     config.data.num_diagnoses = registry.num_diagnoses
-    
-    # Create transforms
+
+    if config.data.num_findings == 0 or config.data.num_diagnoses == 0:
+        raise RuntimeError(
+            "DataRegistry has 0 findings or 0 diagnoses. "
+            "Run preprocessing first so reports have NLP-extracted labels."
+        )
+
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
-    
-    # Create datasets with registry
+
+    # Tier2Dataset expects data_dir to contain preprocessed/ and reports/ directly
     train_dataset = Tier2Dataset(
-        data_dir=str(data_dir / 'train'),
-        transform=train_transform,
-        registry=registry,
+        data_dir=str(data_dir), split="train", transform=train_transform, registry=registry,
     )
-    
     val_dataset = Tier2Dataset(
-        data_dir=str(data_dir / 'val'),
-        transform=val_transform,
-        registry=registry,
+        data_dir=str(data_dir), split="val", transform=val_transform, registry=registry,
     )
-    
-    logger.info(f"Train samples: {len(train_dataset)}, Val samples: {len(val_dataset)}")
-    
-    # Create data loaders
+    logger.info(f"Train: {len(train_dataset)} samples, Val: {len(val_dataset)} samples")
+
+    if len(train_dataset) == 0:
+        raise RuntimeError(
+            f"No Tier 2 training samples found in {data_dir}. "
+            "Ensure preprocessed/ and reports/ subdirs exist with matching case IDs."
+        )
+
     batch_size = args.batch_size or config.tier2.batch_size
     train_loader = torch.utils.data.DataLoader(
-        train_dataset,
-        batch_size=batch_size,
-        shuffle=True,
-        num_workers=args.num_workers,
-        pin_memory=True,
-        drop_last=True,
+        train_dataset, batch_size=batch_size, shuffle=True,
+        num_workers=args.num_workers, pin_memory=True,
+        drop_last=len(train_dataset) >= batch_size,
     )
     val_loader = torch.utils.data.DataLoader(
-        val_dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=args.num_workers,
-        pin_memory=True,
+        val_dataset, batch_size=batch_size, shuffle=False,
+        num_workers=args.num_workers, pin_memory=True,
     )
-    
-    # Create trainer with Tier 1 weights
-    tier1_checkpoint = args.tier1_checkpoint
+
+    # Find Tier 1 checkpoint
+    tier1_checkpoint = getattr(args, "tier1_checkpoint", None)
     if not tier1_checkpoint:
-        # Try to find best Tier 1 checkpoint
-        tier1_dir = Path(args.output_dir) / 'checkpoints' / 'tier1'
-        if (tier1_dir / 'best.pth').exists():
-            tier1_checkpoint = str(tier1_dir / 'best.pth')
-    
-    trainer = create_tier2_trainer(
-        config,
-        tier1_checkpoint=tier1_checkpoint,
-        device=device,
-    )
-    
-    # Attach registry so it gets saved with checkpoints
+        candidate = Path(config.checkpoint_dir) / "tier1" / "best.pth"
+        if candidate.exists():
+            tier1_checkpoint = str(candidate)
+            logger.info(f"Auto-detected Tier 1 checkpoint: {tier1_checkpoint}")
+        else:
+            logger.warning("No Tier 1 checkpoint found — Tier 2 will train from scratch")
+
+    from training import create_tier2_trainer
+    trainer = create_tier2_trainer(config, tier1_checkpoint=tier1_checkpoint, device=device)
     trainer.registry = registry
-    
-    # Resume if specified
+
     if args.resume:
         trainer.load_checkpoint(args.resume)
         logger.info(f"Resumed from: {args.resume}")
-    
-    # Train
-    epochs = args.epochs or config.tier2.epochs
-    history = trainer.fit(
-        train_loader=train_loader,
-        val_loader=val_loader,
-        loss_fn=None,  # Uses internal loss
-        epochs=epochs,
-        patience=config.tier2.patience,
-    )
-    
-    logger.info("Tier 2 training complete!")
-    logger.info(f"Best validation loss: {trainer.best_val_loss:.4f}")
-    
-    return trainer.checkpoint_dir / 'best.pth'
 
+    epochs = args.epochs or config.tier2.epochs
+    trainer.fit(
+        train_loader=train_loader, val_loader=val_loader,
+        loss_fn=None, epochs=epochs, patience=config.tier2.patience,
+    )
+
+    logger.info(f"Tier 2 complete. Best val loss: {trainer.best_val_loss:.4f}")
+    return trainer.checkpoint_dir / "best.pth"
+
+
+# ── Inference ──────────────────────────────────────────────────────────────────
 
 def run_inference(args, config, logger):
-    """Run inference on new data."""
     from inference import load_model_for_inference
-    
-    logger.info("Starting inference...")
-    
-    # Setup device
-    device = args.device if torch.cuda.is_available() else 'cpu'
-    
-    # Load model
+
+    device = _resolve_device(args.device)
+
     checkpoint_path = args.checkpoint
     if not checkpoint_path:
-        # Try to find best checkpoint
-        tier2_dir = Path(args.output_dir) / 'checkpoints' / 'tier2'
-        if (tier2_dir / 'best.pth').exists():
-            checkpoint_path = str(tier2_dir / 'best.pth')
-        else:
-            tier1_dir = Path(args.output_dir) / 'checkpoints' / 'tier1'
-            if (tier1_dir / 'best.pth').exists():
-                checkpoint_path = str(tier1_dir / 'best.pth')
-    
+        for subdir in ["tier2", "tier1"]:
+            candidate = Path(args.output_dir) / "checkpoints" / subdir / "best.pth"
+            if candidate.exists():
+                checkpoint_path = str(candidate)
+                break
+
     if not checkpoint_path:
-        raise ValueError("No checkpoint found. Please specify --checkpoint")
-    
+        raise ValueError("No checkpoint found. Specify --checkpoint")
+
     predictor = load_model_for_inference(
         checkpoint_path=checkpoint_path,
         config=config,
         include_report_generator=True,
         device=device,
     )
-    
-    # Run inference
-    input_path = args.input
-    if not input_path:
-        raise ValueError("Please specify --input for inference")
-    
-    results = predictor.predict_from_dicom(input_path)
-    
-    # Print results
+
+    if not args.input:
+        raise ValueError("Specify --input for inference")
+
+    results = predictor.predict_from_dicom(args.input)
+
     logger.info("=" * 50)
     logger.info("INFERENCE RESULTS")
     logger.info("=" * 50)
-    
-    logger.info(f"\nPredicted Diagnosis: {results['predicted_diagnosis']}")
+    logger.info(f"Diagnosis:  {results['predicted_diagnosis']}")
     logger.info(f"Confidence: {results['diagnosis_confidence']:.2%}")
-    
-    logger.info(f"\nPredicted Findings:")
-    for finding in results['predicted_findings']:
-        logger.info(f"  - {finding}")
-    
-    if 'generated_report' in results:
-        logger.info(f"\nGenerated Report:")
-        logger.info(results['generated_report'])
-    
+    logger.info("Findings:")
+    for f in results.get("predicted_findings", []):
+        logger.info(f"  - {f}")
+    if "generated_report" in results:
+        logger.info(f"Report:\n{results['generated_report']}")
+
     return results
 
 
+# ── Full pipeline ──────────────────────────────────────────────────────────────
+
 def run_full_pipeline(args, config, logger):
-    """Run the complete pipeline."""
-    logger.info("Running full pipeline...")
-    
-    # 1. Preprocessing
+    logger.info("Running full pipeline ...")
+
+    # Detect small dataset mode (no separate --tier1_data)
+    if not getattr(args, "tier1_data", None):
+        config.small_dataset_mode = True
+        logger.info(
+            "Small dataset mode: Tier 1 will reuse Tier 2 preprocessed data with KG soft labels"
+        )
+
+    # 1. Preprocess
     if args.data_dir:
-        preprocessed_dir = run_preprocessing(args, config, logger)
-        args.preprocessed_dir = str(preprocessed_dir)
-    
-    # 2. Tier 1 training
+        output_dir = run_preprocessing(args, config, logger)
+        # Point tier2_data at the output so Tier 1 and Tier 2 can find it
+        args.tier2_data = str(output_dir)
+    elif not getattr(args, "tier2_data", None):
+        raise ValueError("Provide --data_dir (raw data) or --tier2_data (already preprocessed)")
+
+    # 2. Tier 1
     tier1_checkpoint = run_tier1_training(args, config, logger)
     args.tier1_checkpoint = str(tier1_checkpoint)
-    
-    # 3. Tier 2 training
+
+    # 3. Tier 2
     tier2_checkpoint = run_tier2_training(args, config, logger)
-    
+
     logger.info("=" * 50)
     logger.info("FULL PIPELINE COMPLETE")
-    logger.info("=" * 50)
     logger.info(f"Tier 1 checkpoint: {tier1_checkpoint}")
     logger.info(f"Tier 2 checkpoint: {tier2_checkpoint}")
-    
     return tier2_checkpoint
 
 
+# ── Entry point ────────────────────────────────────────────────────────────────
+
 def main():
-    """Main entry point."""
     args = parse_args()
-    
-    # Setup logging
-    log_dir = Path(args.output_dir) / 'logs'
+
+    log_dir = Path(args.output_dir) / "logs"
     logger = setup_logger(
-        name='ct_analysis',
+        name="ct_analysis",
         log_dir=str(log_dir),
         level=logging.DEBUG if args.verbose else logging.INFO,
     )
-    
-    logger.info(f"CT Scan Analysis Pipeline - Mode: {args.mode}")
-    logger.info(f"Arguments: {vars(args)}")
-    
-    # Set seed
+    logger.info(f"CT Scan Analysis Pipeline — mode: {args.mode}")
+    logger.info(f"Args: {vars(args)}")
+
     set_seed(args.seed)
-    
-    # Load config
-    if args.config:
-        # Load from YAML
-        with open(args.config, 'r') as f:
-            config_dict = yaml.safe_load(f)
-        # Merge with default config
-        config = get_tier1_config(args.platform)  # Start with base
-    else:
-        # Use default config
-        if args.mode in ['tier1', 'full', 'preprocess']:
-            config = get_tier1_config(args.platform)
+
+    # Load config — platform-aware
+    if args.platform == "kaggle":
+        from config import get_tier1_kaggle_config, get_tier2_kaggle_config
+        if args.mode in ["tier1", "full", "preprocess"]:
+            config = get_tier1_kaggle_config()
         else:
-            config = get_tier2_config(args.platform)
-    
-    # Override config with CLI args
-    if args.output_dir:
-        config.output_dir = args.output_dir
-        config.checkpoint_dir = str(Path(args.output_dir) / 'checkpoints')
-        config.log_dir = str(Path(args.output_dir) / 'logs')
-    
-    # Create output directories
+            config = get_tier2_kaggle_config()
+        logger.info("Using Kaggle config (dual T4, mixed precision, batch_size=8/4)")
+    elif args.platform == "aws":
+        from config import get_tier1_aws_config, get_tier2_aws_config
+        if args.mode in ["tier1", "full", "preprocess"]:
+            config = get_tier1_aws_config()
+        else:
+            config = get_tier2_aws_config()
+    else:
+        if args.mode in ["tier1", "full", "preprocess"]:
+            config = get_tier1_config()
+        else:
+            config = get_tier2_config()
+
+    # Apply CLI overrides
+    config.output_dir = args.output_dir
+    config.checkpoint_dir = str(Path(args.output_dir) / "checkpoints")
+    config.log_dir = str(Path(args.output_dir) / "logs")
+    config.cache_dir = str(Path(args.output_dir) / "cache")
+
     Path(config.output_dir).mkdir(parents=True, exist_ok=True)
     Path(config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
-    
+    Path(config.cache_dir).mkdir(parents=True, exist_ok=True)
+
     try:
-        if args.mode == 'preprocess':
+        if args.mode == "preprocess":
             run_preprocessing(args, config, logger)
-        
-        elif args.mode == 'tier1':
+        elif args.mode == "tier1":
             run_tier1_training(args, config, logger)
-        
-        elif args.mode == 'tier2':
+        elif args.mode == "tier2":
             run_tier2_training(args, config, logger)
-        
-        elif args.mode == 'inference':
+        elif args.mode == "inference":
             run_inference(args, config, logger)
-        
-        elif args.mode == 'full':
+        elif args.mode == "full":
             run_full_pipeline(args, config, logger)
-        
-        elif args.mode == 'evaluate':
+        elif args.mode == "evaluate":
             logger.error("Evaluate mode not yet implemented")
             sys.exit(1)
-        
-        else:
-            logger.error(f"Unknown mode: {args.mode}")
-            sys.exit(1)
-        
-        logger.info("Pipeline completed successfully!")
-        
+
+        logger.info("Pipeline completed successfully.")
+
     except Exception as e:
-        logger.exception(f"Pipeline failed with error: {e}")
+        logger.exception(f"Pipeline failed: {e}")
         sys.exit(1)
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     main()
