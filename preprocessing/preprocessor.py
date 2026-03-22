@@ -63,6 +63,8 @@ class Preprocessor:
         
         if extract_radiomics:
             self.radiomics_extractor = RadiomicsExtractor()
+            logger.info(f"Radiomics backend: Level {self.radiomics_extractor.level} "
+                        f"({'TotalSegmentator+pyradiomics' if self.radiomics_extractor.level == 1 else 'HU-masks+pyradiomics' if self.radiomics_extractor.level == 2 else 'numpy/scipy fallback'})")
         else:
             self.radiomics_extractor = None
         
@@ -99,13 +101,17 @@ class Preprocessor:
         
         logger.debug(f"Loaded volume: shape={original_shape}, spacing={original_spacing}")
         
-        # 2. Extract radiomics (on original HU volume before windowing)
+        # 2. Extract radiomics on original HU volume before windowing.
+        #    Pass spacing so TotalSegmentator and pyradiomics shape features are correct.
+        #    Level 1: TotalSegmentator per-organ masks + pyradiomics
+        #    Level 2: HU-threshold masks + pyradiomics
+        #    Level 3: pure numpy/scipy fallback
         if self.extract_radiomics and self.radiomics_extractor:
-            # Create simple lung mask for radiomics
-            lung_mask = create_lung_mask(volume_hu)
-            radiomics = self.radiomics_extractor.extract(volume_hu, lung_mask)
-            
-            # Ensure consistent dimension
+            radiomics = self.radiomics_extractor.extract(
+                volume_hu,
+                mask=None,          # Level 1 generates its own masks via TotalSegmentator
+                spacing=tuple(original_spacing),
+            )
             if len(radiomics) < self.radiomics_dim:
                 radiomics = np.pad(radiomics, (0, self.radiomics_dim - len(radiomics)))
             elif len(radiomics) > self.radiomics_dim:
