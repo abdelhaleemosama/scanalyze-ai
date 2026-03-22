@@ -36,6 +36,7 @@ class Preprocessor:
         radiomics_dim: int = 1500,
         extract_radiomics: bool = True,
         dicom_backend: str = "auto",
+        report_parser=None,  # Optional[ReportNLPParser]
     ):
         """
         Initialize the preprocessor.
@@ -46,11 +47,13 @@ class Preprocessor:
             radiomics_dim: Number of radiomics features
             extract_radiomics: Whether to extract radiomics features
             dicom_backend: DICOM loading backend
+            report_parser: Optional ReportNLPParser for enriching report JSONs
         """
         self.target_spacing = target_spacing
         self.target_shape = target_shape
         self.radiomics_dim = radiomics_dim
         self.extract_radiomics = extract_radiomics
+        self.report_parser = report_parser
         
         self.dicom_loader = DicomLoader(backend=dicom_backend)
         self.volume_processor = VolumeProcessor(
@@ -169,6 +172,70 @@ class Preprocessor:
         logger.info(f"Saved preprocessed data to: {output_path}")
         
         return output_path
+
+
+    def preprocess_and_save_with_report(
+        self,
+        dicom_dir: Union[str, Path],
+        report_path: Union[str, Path],
+        output_npz_path: Union[str, Path],
+        output_report_json_path: Union[str, Path],
+    ) -> Tuple[Path, Path]:
+        """
+        Preprocess a DICOM scan and enrich its associated report with NLP parsing.
+
+        Steps:
+        1. Preprocess the DICOM and save as .npz
+        2. Read the report file (.txt or .json)
+        3. If diagnosis or findings are missing, run report_parser.enrich_report_json()
+        4. Save the enriched report as .json
+
+        Args:
+            dicom_dir: Path to DICOM directory
+            report_path: Path to report file (.txt or .json)
+            output_npz_path: Destination for preprocessed .npz
+            output_report_json_path: Destination for enriched report .json
+
+        Returns:
+            (npz_path, report_json_path)
+        """
+        report_path = Path(report_path)
+        output_report_json_path = Path(output_report_json_path)
+
+        # 1. Preprocess scan
+        npz_path = self.preprocess_and_save(dicom_dir, output_npz_path)
+
+        # 2. Read report
+        try:
+            with open(report_path, "r", encoding="utf-8") as f:
+                report_data = json.load(f)
+        except Exception as e:
+            logger.error(f"Failed to read report {report_path}: {e}")
+            return npz_path, output_report_json_path
+
+        # Normalise raw .txt format (findings/opinion keys → findings_text/opinion_text)
+        if "findings_text" not in report_data and "findings" in report_data:
+            raw_findings = report_data.pop("findings", "")
+            raw_opinion = report_data.pop("opinion", "")
+            if isinstance(raw_findings, str):
+                report_data["findings_text"] = raw_findings
+                report_data["opinion_text"] = raw_opinion
+                report_data["findings"] = {}
+                report_data.setdefault("diagnosis", "")
+
+        # 3. Enrich with NLP parser if available and needed
+        if self.report_parser is not None:
+            report_data = self.report_parser.enrich_report_json(report_data)
+        else:
+            logger.debug("No report_parser set; skipping NLP enrichment")
+
+        # 4. Save enriched report
+        output_report_json_path.parent.mkdir(parents=True, exist_ok=True)
+        with open(output_report_json_path, "w", encoding="utf-8") as f:
+            json.dump(report_data, f, indent=2)
+
+        logger.info(f"Saved enriched report to: {output_report_json_path}")
+        return npz_path, output_report_json_path
 
 
 def preprocess_case(

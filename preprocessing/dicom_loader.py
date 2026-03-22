@@ -1,8 +1,8 @@
-"""DICOM loading utilities."""
+"""DICOM loading utilities with multi-series support."""
 
 import logging
 from pathlib import Path
-from typing import Tuple, Optional, List, Union
+from typing import Tuple, Optional, List, Dict, Union
 import numpy as np
 
 try:
@@ -20,16 +20,26 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _series_priority(num_slices: int, image_type: List[str]) -> Tuple[int, int]:
+    """
+    Return a sort key for series selection.
+    Higher is better: (is_original_primary, num_slices).
+    """
+    is_original = int(
+        "ORIGINAL" in image_type and "PRIMARY" in image_type
+    )
+    return (is_original, num_slices)
+
+
 class DicomLoader:
     """
     Load DICOM series and convert to numpy arrays.
     Supports both pydicom and SimpleITK backends.
+    Handles multi-series patient folders by selecting the best series.
     """
-    
+
     def __init__(self, backend: str = "auto"):
         """
-        Initialize the DICOM loader.
-        
         Args:
             backend: 'pydicom', 'sitk', or 'auto' (prefer SimpleITK)
         """
@@ -37,130 +47,245 @@ class DicomLoader:
             self.backend = "sitk" if HAS_SITK else "pydicom"
         else:
             self.backend = backend
-        
+
         if self.backend == "sitk" and not HAS_SITK:
             raise ImportError("SimpleITK is required for sitk backend")
         if self.backend == "pydicom" and not HAS_PYDICOM:
             raise ImportError("pydicom is required for pydicom backend")
-        
+
         logger.info(f"DicomLoader using backend: {self.backend}")
-    
-    def load_series(
-        self,
-        dicom_dir: Union[str, Path],
-    ) -> Tuple[np.ndarray, dict]:
+
+    def list_series(self, dicom_dir: Union[str, Path]) -> List[Dict]:
         """
-        Load a DICOM series from a directory.
-        
-        Args:
-            dicom_dir: Path to directory containing DICOM files
-            
+        List all DICOM series found in a directory.
+
         Returns:
-            volume: 3D numpy array in HU (D, H, W)
-            metadata: Dictionary with spacing, origin, direction, etc.
+            List of dicts: [{"series_id", "num_slices", "description", "image_type"}]
         """
         dicom_dir = Path(dicom_dir)
-        
+        if self.backend == "sitk":
+            return self._list_series_sitk(dicom_dir)
+        else:
+            return self._list_series_pydicom(dicom_dir)
+
+    def load_series(self, dicom_dir: Union[str, Path]) -> Tuple[np.ndarray, dict]:
+        """
+        Load the best DICOM series from a directory.
+
+        When multiple series are present, selects the one with the most slices,
+        preferring ORIGINAL/PRIMARY image type. Logs a warning when multiple
+        series are found.
+
+        Returns:
+            volume: 3D numpy array in HU (D, H, W)
+            metadata: dict with spacing, origin, direction, num_slices, series_id
+        """
+        dicom_dir = Path(dicom_dir)
         if self.backend == "sitk":
             return self._load_sitk(dicom_dir)
         else:
             return self._load_pydicom(dicom_dir)
-    
-    def _load_sitk(self, dicom_dir: Path) -> Tuple[np.ndarray, dict]:
-        """Load using SimpleITK."""
-        # Get series IDs
+
+    # ── SimpleITK backend ──────────────────────────────────────────────────────
+
+    def _list_series_sitk(self, dicom_dir: Path) -> List[Dict]:
         reader = sitk.ImageSeriesReader()
         series_ids = reader.GetGDCMSeriesIDs(str(dicom_dir))
-        
+        result = []
+        for sid in series_ids:
+            files = reader.GetGDCMSeriesFileNames(str(dicom_dir), sid)
+            # Read first file for metadata
+            file_reader = sitk.ImageFileReader()
+            file_reader.SetFileName(files[0])
+            file_reader.LoadPrivateTagsOn()
+            file_reader.ReadImageInformation()
+            image_type = []
+            try:
+                image_type = file_reader.GetMetaData("0008|0008").split("\\")
+            except Exception:
+                pass
+            description = ""
+            try:
+                description = file_reader.GetMetaData("0008|103e")
+            except Exception:
+                pass
+            result.append({
+                "series_id": sid,
+                "num_slices": len(files),
+                "description": description.strip(),
+                "image_type": image_type,
+            })
+        return result
+
+    def _load_sitk(self, dicom_dir: Path) -> Tuple[np.ndarray, dict]:
+        reader = sitk.ImageSeriesReader()
+        series_ids = reader.GetGDCMSeriesIDs(str(dicom_dir))
+
         if not series_ids:
             raise ValueError(f"No DICOM series found in {dicom_dir}")
-        
-        # Use first series
-        dicom_files = reader.GetGDCMSeriesFileNames(str(dicom_dir), series_ids[0])
+
+        if len(series_ids) > 1:
+            # Select best series
+            series_info = self._list_series_sitk(dicom_dir)
+            best = max(
+                series_info,
+                key=lambda s: _series_priority(s["num_slices"], s["image_type"]),
+            )
+            selected_id = best["series_id"]
+            logger.warning(
+                f"Multiple series found in {dicom_dir.name} ({len(series_ids)} series). "
+                f"Selected series '{selected_id}' with {best['num_slices']} slices "
+                f"(type: {best['image_type']})."
+            )
+        else:
+            selected_id = series_ids[0]
+
+        dicom_files = reader.GetGDCMSeriesFileNames(str(dicom_dir), selected_id)
         reader.SetFileNames(dicom_files)
-        
-        # Read image
         image = reader.Execute()
-        
-        # Convert to numpy (SimpleITK uses (D, H, W) order)
+
         volume = sitk.GetArrayFromImage(image)
-        
-        # Get metadata
         metadata = {
             "spacing": image.GetSpacing(),  # (W, H, D) in SimpleITK
             "origin": image.GetOrigin(),
             "direction": image.GetDirection(),
             "size": image.GetSize(),
             "num_slices": volume.shape[0],
+            "series_id": selected_id,
         }
-        
+
         logger.debug(f"Loaded volume shape: {volume.shape}, spacing: {metadata['spacing']}")
         return volume.astype(np.float32), metadata
-    
+
+    # ── pydicom backend ────────────────────────────────────────────────────────
+
+    def _list_series_pydicom(self, dicom_dir: Path) -> List[Dict]:
+        dcm_files = list(dicom_dir.glob("*.dcm"))
+        if not dcm_files:
+            dcm_files = [f for f in dicom_dir.iterdir() if f.is_file()]
+
+        series_map: Dict[str, List] = {}
+        for f in dcm_files:
+            try:
+                ds = pydicom.dcmread(str(f), stop_before_pixels=True)
+                sid = str(getattr(ds, "SeriesInstanceUID", "unknown"))
+                series_map.setdefault(sid, []).append(ds)
+            except Exception:
+                pass
+
+        result = []
+        for sid, slices in series_map.items():
+            image_type = list(getattr(slices[0], "ImageType", []))
+            description = str(getattr(slices[0], "SeriesDescription", ""))
+            result.append({
+                "series_id": sid,
+                "num_slices": len(slices),
+                "description": description.strip(),
+                "image_type": image_type,
+            })
+        return result
+
     def _load_pydicom(self, dicom_dir: Path) -> Tuple[np.ndarray, dict]:
-        """Load using pydicom."""
-        # Find all DICOM files
-        dicom_files = list(dicom_dir.glob("*.dcm"))
-        if not dicom_files:
-            # Try without extension
-            dicom_files = [f for f in dicom_dir.iterdir() if f.is_file()]
-        
-        if not dicom_files:
+        dcm_files = list(dicom_dir.glob("*.dcm"))
+        if not dcm_files:
+            dcm_files = [f for f in dicom_dir.iterdir() if f.is_file()]
+
+        if not dcm_files:
             raise ValueError(f"No DICOM files found in {dicom_dir}")
-        
+
         # Load all slices
-        slices = []
-        for dcm_path in dicom_files:
+        all_slices = []
+        for dcm_path in dcm_files:
             try:
                 ds = pydicom.dcmread(str(dcm_path))
-                slices.append(ds)
+                all_slices.append(ds)
             except Exception as e:
                 logger.warning(f"Failed to read {dcm_path}: {e}")
-        
-        if not slices:
+
+        if not all_slices:
             raise ValueError(f"No valid DICOM files in {dicom_dir}")
-        
-        # Sort by slice location
-        slices.sort(key=lambda x: float(x.ImagePositionPatient[2]) if hasattr(x, 'ImagePositionPatient') else float(x.InstanceNumber))
-        
-        # Convert to HU
-        volume = self._slices_to_hu(slices)
-        
-        # Get spacing
-        first_slice = slices[0]
-        pixel_spacing = first_slice.PixelSpacing if hasattr(first_slice, 'PixelSpacing') else [1.0, 1.0]
-        
-        if len(slices) > 1:
-            slice_thickness = abs(
-                float(slices[1].ImagePositionPatient[2]) - float(slices[0].ImagePositionPatient[2])
-            ) if hasattr(slices[0], 'ImagePositionPatient') else float(first_slice.SliceThickness)
+
+        # Group by SeriesInstanceUID if available
+        has_series_uid = hasattr(all_slices[0], "SeriesInstanceUID")
+        if has_series_uid:
+            series_map: Dict[str, List] = {}
+            for ds in all_slices:
+                sid = str(getattr(ds, "SeriesInstanceUID", "unknown"))
+                series_map.setdefault(sid, []).append(ds)
+
+            if len(series_map) > 1:
+                # Select best series
+                series_info = [
+                    {
+                        "series_id": sid,
+                        "num_slices": len(slices),
+                        "image_type": list(getattr(slices[0], "ImageType", [])),
+                        "slices": slices,
+                    }
+                    for sid, slices in series_map.items()
+                ]
+                best = max(
+                    series_info,
+                    key=lambda s: _series_priority(s["num_slices"], s["image_type"]),
+                )
+                logger.warning(
+                    f"Multiple series found in {dicom_dir.name} ({len(series_map)} series). "
+                    f"Selected series '{best['series_id']}' with {best['num_slices']} slices."
+                )
+                slices = best["slices"]
+                selected_id = best["series_id"]
+            else:
+                slices = all_slices
+                selected_id = list(series_map.keys())[0]
         else:
-            slice_thickness = float(first_slice.SliceThickness) if hasattr(first_slice, 'SliceThickness') else 1.0
-        
+            # No SeriesInstanceUID — use all slices
+            slices = all_slices
+            selected_id = "unknown"
+
+        # Sort by slice location
+        slices.sort(
+            key=lambda x: (
+                float(x.ImagePositionPatient[2])
+                if hasattr(x, "ImagePositionPatient")
+                else float(getattr(x, "InstanceNumber", 0))
+            )
+        )
+
+        volume = self._slices_to_hu(slices)
+
+        first_slice = slices[0]
+        pixel_spacing = getattr(first_slice, "PixelSpacing", [1.0, 1.0])
+        if len(slices) > 1:
+            slice_thickness = (
+                abs(
+                    float(slices[1].ImagePositionPatient[2])
+                    - float(slices[0].ImagePositionPatient[2])
+                )
+                if hasattr(slices[0], "ImagePositionPatient")
+                else float(getattr(first_slice, "SliceThickness", 1.0))
+            )
+        else:
+            slice_thickness = float(getattr(first_slice, "SliceThickness", 1.0))
+
         metadata = {
             "spacing": (float(pixel_spacing[0]), float(pixel_spacing[1]), slice_thickness),
             "num_slices": len(slices),
-            "modality": first_slice.Modality if hasattr(first_slice, 'Modality') else "CT",
+            "modality": str(getattr(first_slice, "Modality", "CT")),
+            "series_id": selected_id,
         }
-        
+
         logger.debug(f"Loaded volume shape: {volume.shape}, spacing: {metadata['spacing']}")
         return volume, metadata
-    
+
     def _slices_to_hu(self, slices: List) -> np.ndarray:
         """Convert DICOM slices to Hounsfield Units."""
-        # Stack pixel arrays
         images = np.stack([s.pixel_array.astype(np.float32) for s in slices])
-        
-        # Get rescale parameters
         first_slice = slices[0]
-        intercept = float(first_slice.RescaleIntercept) if hasattr(first_slice, 'RescaleIntercept') else 0
-        slope = float(first_slice.RescaleSlope) if hasattr(first_slice, 'RescaleSlope') else 1
-        
-        # Apply rescaling
+        intercept = float(getattr(first_slice, "RescaleIntercept", 0))
+        slope = float(getattr(first_slice, "RescaleSlope", 1))
         if slope != 1:
             images = images * slope
         images = images + intercept
-        
         return images
 
 
@@ -168,16 +293,6 @@ def load_dicom_series(
     dicom_dir: Union[str, Path],
     backend: str = "auto",
 ) -> Tuple[np.ndarray, dict]:
-    """
-    Convenience function to load a DICOM series.
-    
-    Args:
-        dicom_dir: Path to DICOM directory
-        backend: 'pydicom', 'sitk', or 'auto'
-        
-    Returns:
-        volume: 3D numpy array in HU
-        metadata: Dictionary with spacing and other info
-    """
+    """Convenience function to load a DICOM series."""
     loader = DicomLoader(backend=backend)
     return loader.load_series(dicom_dir)
