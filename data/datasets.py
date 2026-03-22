@@ -48,6 +48,7 @@ class Tier1Dataset(Dataset):
         registry: Optional['DataRegistry'] = None,
         split_ratio: Tuple[float, float, float] = (0.7, 0.15, 0.15),
         seed: int = 42,
+        reports_dir: Optional[str] = None,
     ):
         """
         Initialize Tier 1 dataset.
@@ -61,11 +62,15 @@ class Tier1Dataset(Dataset):
                       is not given, creates a registry-aware SoftLabelGenerator.
             split_ratio: (train, val, test) split ratios
             seed: Random seed for splitting
+            reports_dir: Optional path to reports directory. When set, diagnosis is
+                         read from the corresponding <case_id>.json report file for
+                         each NPZ in the flat preprocessed dir (small dataset mode).
         """
         self.data_dir = Path(data_dir)
         self.split = split
         self.transform = transform
         self.registry = registry
+        self.reports_dir = Path(reports_dir) if reports_dir else None
         
         # Build soft label generator: use provided, or create from registry, or legacy
         if soft_label_generator is not None:
@@ -94,7 +99,7 @@ class Tier1Dataset(Dataset):
         )
         
         if has_subfolders:
-            # Folder structure: diagnosis/case.npz
+            # Mode 1: Folder structure — diagnosis/case.npz
             for diagnosis_dir in self.data_dir.iterdir():
                 if diagnosis_dir.is_dir() and not diagnosis_dir.name.startswith('.'):
                     diagnosis = normalize_diagnosis_name(diagnosis_dir.name)
@@ -105,8 +110,35 @@ class Tier1Dataset(Dataset):
                             'diagnosis': diagnosis,
                             'case_id': npz_file.stem,
                         })
+
+        elif self.reports_dir is not None:
+            # Mode 3: Flat NPZ + external reports dir (small dataset mode).
+            # Diagnosis is read from reports_dir/<case_id>.json.
+            for npz_file in self.data_dir.glob("*.npz"):
+                case_id = npz_file.stem
+                report_json = self.reports_dir / f"{case_id}.json"
+
+                if report_json.exists():
+                    try:
+                        with open(report_json) as f:
+                            report_data = json.load(f)
+                        diagnosis = report_data.get("diagnosis", "unknown") or "unknown"
+                        diagnosis = normalize_diagnosis_name(diagnosis)
+                    except Exception as e:
+                        logger.warning(f"Failed to read report for {case_id}: {e}")
+                        diagnosis = "unknown"
+                else:
+                    logger.debug(f"No report JSON for {case_id}; skipping")
+                    continue
+
+                samples.append({
+                    'path': str(npz_file),
+                    'diagnosis': diagnosis,
+                    'case_id': case_id,
+                })
+
         else:
-            # Flat structure: case.npz with metadata inside
+            # Mode 2: Flat structure — case.npz with embedded diagnosis metadata
             for npz_file in self.data_dir.glob("*.npz"):
                 try:
                     # Try to load diagnosis from file
@@ -258,27 +290,49 @@ class Tier2Dataset(Dataset):
     def _find_samples(self) -> List[Dict]:
         """Find samples with both preprocessed data and reports."""
         samples = []
-        
+
         for npz_file in self.preprocessed_dir.glob("*.npz"):
             case_id = npz_file.stem
-            report_file = self.reports_dir / f"{case_id}.json"
-            
-            if report_file.exists():
-                try:
-                    with open(report_file) as f:
-                        report_data = json.load(f)
-                    
-                    samples.append({
-                        'npz_path': str(npz_file),
-                        'report_path': str(report_file),
-                        'case_id': case_id,
-                        'diagnosis': normalize_diagnosis_name(report_data.get('diagnosis', 'unknown')),
-                        'findings': report_data.get('findings', {}),
-                        'report_text': report_data.get('full_report', '') or report_data.get('findings_text', ''),
-                    })
-                except Exception as e:
-                    logger.warning(f"Failed to load report for {case_id}: {e}")
-        
+
+            # Prefer already-converted .json; fall back to raw .txt
+            json_report = self.reports_dir / f"{case_id}.json"
+            txt_report = self.reports_dir / f"{case_id}.txt"
+
+            if json_report.exists():
+                report_file = json_report
+                is_raw = False
+            elif txt_report.exists():
+                report_file = txt_report
+                is_raw = True
+            else:
+                continue
+
+            try:
+                with open(report_file) as f:
+                    report_data = json.load(f)
+
+                if is_raw:
+                    findings_text = report_data.get('findings', '')
+                    opinion_text = report_data.get('opinion', '')
+                    report_text = findings_text + "\n" + opinion_text
+                    findings = {}
+                    diagnosis = report_data.get('diagnosis', '') or ''
+                else:
+                    report_text = report_data.get('full_report', '') or report_data.get('findings_text', '')
+                    findings = report_data.get('findings', {})
+                    diagnosis = report_data.get('diagnosis', 'unknown')
+
+                samples.append({
+                    'npz_path': str(npz_file),
+                    'report_path': str(report_file),
+                    'case_id': case_id,
+                    'diagnosis': normalize_diagnosis_name(diagnosis or 'unknown'),
+                    'findings': findings,
+                    'report_text': report_text,
+                })
+            except Exception as e:
+                logger.warning(f"Failed to load report for {case_id}: {e}")
+
         return samples
     
     def _apply_split(self, split_ratio: Tuple[float, float, float], seed: int):
