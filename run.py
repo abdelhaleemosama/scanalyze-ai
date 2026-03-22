@@ -589,7 +589,13 @@ def main():
             config = get_tier1_kaggle_config()
         else:
             config = get_tier2_kaggle_config()
-        logger.info("Using Kaggle config (dual T4, mixed precision, batch_size=8/4)")
+        # On free tier (single T4), halve the batch sizes to avoid OOM
+        if torch.cuda.device_count() < 2:
+            config.tier1.batch_size = 4
+            config.tier2.batch_size = 2
+            logger.info("Using Kaggle config (single T4, mixed precision, batch_size=4/2)")
+        else:
+            logger.info("Using Kaggle config (dual T4, mixed precision, batch_size=8/4)")
     elif args.platform == "aws":
         from config import get_tier1_aws_config, get_tier2_aws_config
         if args.mode in ["tier1", "full", "preprocess"]:
