@@ -218,39 +218,44 @@ class DataRegistry:
         return diagnoses
     
     def _scan_tier2_data(self, data_dir: str) -> Tuple[Set[str], Set[str]]:
-        """Scan Tier 2 JSON reports for diagnoses and findings."""
+        """Scan Tier 2 reports (JSON and TXT) for diagnoses and findings."""
         diagnoses = set()
         findings = set()
         data_path = Path(data_dir)
-        
-        # Look for reports directory
+
+        # Look for reports directory, fall back to flat structure
         reports_dir = data_path / 'reports'
         if not reports_dir.exists():
-            # Try flat structure
             reports_dir = data_path
-        
-        for json_file in reports_dir.glob("*.json"):
+
+        # Collect both .json and .txt report files
+        report_files = list(reports_dir.glob("*.json")) + list(reports_dir.glob("*.txt"))
+
+        for report_file in report_files:
             try:
-                with open(json_file) as f:
+                with open(report_file) as f:
                     report = json.load(f)
-                
-                # Extract diagnosis
+
+                # Extract diagnosis — skip empty strings
                 diag = report.get('diagnosis', '')
-                if diag:
+                if diag and diag.strip():
                     normalized = self._normalize_name(diag)
                     if normalized and normalized != 'unknown':
                         diagnoses.add(normalized)
-                
-                # Extract finding names (keys of the findings dict)
-                findings_dict = report.get('findings', {})
-                for finding_name in findings_dict.keys():
-                    normalized_f = self._normalize_name(finding_name)
-                    if normalized_f:
-                        findings.add(normalized_f)
-                        
+
+                # Extract finding names only when findings is a dict
+                # (raw text strings are handled by the NLP parser separately)
+                findings_val = report.get('findings', {})
+                if isinstance(findings_val, dict):
+                    for finding_name in findings_val.keys():
+                        normalized_f = self._normalize_name(finding_name)
+                        if normalized_f:
+                            findings.add(normalized_f)
+                # else: findings is raw text — skip, NLP parser handles it
+
             except Exception as e:
-                logger.debug(f"Failed to parse {json_file}: {e}")
-        
+                logger.debug(f"Failed to parse {report_file}: {e}")
+
         return diagnoses, findings
     
     # ── Knowledge Graph queries ─────────────────────────────────────────
@@ -337,9 +342,18 @@ class DataRegistry:
         return labels, weights
     
     def get_diagnosis_index(self, diagnosis: str) -> int:
-        """Get index for a diagnosis. Returns last index if unknown."""
+        """Get index for a diagnosis with safe fallback handling."""
         normalized = self._normalize_name(diagnosis)
-        return self._diagnosis_to_index.get(normalized, self.num_diagnoses - 1)
+        if normalized in self._diagnosis_to_index:
+            return self._diagnosis_to_index[normalized]
+
+        # Prefer explicit fallback classes if they exist in the registry.
+        for fallback_label in ("other", "unknown"):
+            if fallback_label in self._diagnosis_to_index:
+                return self._diagnosis_to_index[fallback_label]
+
+        # Legacy behavior fallback.
+        return self.num_diagnoses - 1
     
     def get_finding_index(self, finding: str) -> Optional[int]:
         """Get index for a finding. Returns None if unknown."""
