@@ -594,6 +594,9 @@ def main():
             config.tier1.batch_size = 4
             config.tier2.batch_size = 2
             logger.info("Using Kaggle config (single T4, mixed precision, batch_size=4/2)")
+            # Force single-threaded data loading to avoid multiprocessing OOM
+            # when TotalSegmentator also spawns workers
+            args.num_workers = 0
         else:
             logger.info("Using Kaggle config (dual T4, mixed precision, batch_size=8/4)")
     elif args.platform == "aws":

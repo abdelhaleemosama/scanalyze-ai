@@ -108,6 +108,26 @@ _EPS    = 1e-10
 # Level 1 — TotalSegmentator segmentation
 # ══════════════════════════════════════════════════════════════════════════════
 
+def _crop_to_chest(
+    volume_hu: np.ndarray,
+    spacing: Tuple[float, float, float],
+    target_mm: float = 300.0,
+) -> Tuple[np.ndarray, int]:
+    """
+    Crop axial slices to the chest region to reduce memory usage.
+    Keeps the central `target_mm` mm of the volume in the Z axis.
+    Returns (cropped_volume, z_start_index).
+    """
+    D = volume_hu.shape[0]
+    z_mm = D * spacing[0]
+    if z_mm <= target_mm:
+        return volume_hu, 0
+    keep_slices = int(target_mm / spacing[0])
+    z_start = max(0, (D - keep_slices) // 2)
+    z_end = min(D, z_start + keep_slices)
+    return volume_hu[z_start:z_end], z_start
+
+
 def segment_with_totalsegmentator(
     volume_hu: np.ndarray,
     spacing: Tuple[float, float, float],
@@ -134,12 +154,16 @@ def segment_with_totalsegmentator(
             output_path = Path(tmp) / "segmentations"
             output_path.mkdir()
 
+            # Crop to chest region to reduce memory (346-slice volumes → ~150 slices)
+            vol_crop, _ = _crop_to_chest(volume_hu, spacing, target_mm=300.0)
+
             # Write volume as NIfTI
-            img = sitk.GetImageFromArray(volume_hu.astype(np.float32))
+            img = sitk.GetImageFromArray(vol_crop.astype(np.float32))
             img.SetSpacing((float(spacing[2]), float(spacing[1]), float(spacing[0])))
             sitk.WriteImage(img, str(input_path))
 
             # Run TotalSegmentator
+            # nr_thr_resamp=1, nr_thr_saving=1: avoid multiprocessing OOM on Colab
             totalsegmentator(
                 input=str(input_path),
                 output=str(output_path),
@@ -147,6 +171,8 @@ def segment_with_totalsegmentator(
                 fast=fast,
                 quiet=True,
                 statistics=False,   # we run pyradiomics ourselves per organ
+                nr_thr_resamp=1,
+                nr_thr_saving=1,
             )
 
             # Load per-organ masks
@@ -156,7 +182,7 @@ def segment_with_totalsegmentator(
                 if seg_file.exists():
                     seg_img = sitk.ReadImage(str(seg_file))
                     mask = sitk.GetArrayFromImage(seg_img).astype(np.uint8)
-                    if mask.shape == volume_hu.shape and mask.sum() > 0:
+                    if mask.shape == vol_crop.shape and mask.sum() > 0:
                         masks[organ] = mask
                         logger.debug(f"  TotalSeg: {organ} — {mask.sum()} voxels")
                     else:
@@ -529,13 +555,15 @@ class RadiomicsExtractor:
         spacing: Tuple[float, float, float],
     ) -> np.ndarray:
         """TotalSegmentator segmentation + pyradiomics per organ."""
-        masks = segment_with_totalsegmentator(volume_hu, spacing, fast=self.fast_totalseg)
+        # Crop to chest before segmentation — reduces memory on long volumes
+        vol_crop, _ = _crop_to_chest(volume_hu, spacing, target_mm=300.0)
+        masks = segment_with_totalsegmentator(vol_crop, spacing, fast=self.fast_totalseg)
 
         if not masks:
             logger.warning("TotalSegmentator returned no masks — falling back to Level 2")
             return self._extract_level2(volume_hu, None, spacing)
 
-        return _extract_with_pyradiomics(volume_hu, masks, spacing)
+        return _extract_with_pyradiomics(vol_crop, masks, spacing)
 
     def _extract_level2(
         self,
