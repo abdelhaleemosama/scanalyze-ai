@@ -532,7 +532,9 @@ class OptimizedTrainer:
             
             if preds is not None:
                 all_preds.append(preds)
-                all_labels.append(batch.get('finding_labels', batch.get('diagnosis_label')))
+                # For Tier 1, use diagnosis_label; for Tier 2, use finding_labels
+                label_key = 'diagnosis_label' if 'diagnosis_label' in batch else 'finding_labels'
+                all_labels.append(batch[label_key])
         
         # Restore training weights
         if use_ema and self.ema:
