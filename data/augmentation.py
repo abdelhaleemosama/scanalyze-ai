@@ -118,6 +118,9 @@ class Augmentation3D:
                 volume = np.flip(volume, axis=2)
             return np.ascontiguousarray(volume)
         
+        # Store original shape for resize after scaling
+        original_shape = volume.shape
+        
         # Rotation
         if any(abs(r) > 0.1 for r in params['rotation']):
             # Rotate around z-axis (axial plane)
@@ -140,7 +143,7 @@ class Augmentation3D:
         if abs(params['scale'] - 1.0) > 0.01:
             volume = ndimage.zoom(volume, params['scale'], order=1)
             # Crop or pad to original size
-            volume = self._resize_to_original(volume, volume.shape)
+            volume = self._resize_to_original(volume, original_shape)
         
         # Flips
         if params['flip_d']:
