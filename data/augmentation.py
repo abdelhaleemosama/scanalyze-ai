@@ -178,32 +178,35 @@ class Augmentation3D:
         """Resize volume back to original shape after scaling."""
         current_shape = volume.shape
         
-        # Pad or crop each dimension
-        result = np.zeros(original_shape, dtype=volume.dtype)
+        # If shapes match, return as-is
+        if current_shape == original_shape:
+            return volume
         
+        # Crop if larger
+        slices = []
         for dim in range(3):
             if current_shape[dim] > original_shape[dim]:
-                # Crop
                 start = (current_shape[dim] - original_shape[dim]) // 2
-                if dim == 0:
-                    volume = volume[start:start + original_shape[0], :, :]
-                elif dim == 1:
-                    volume = volume[:, start:start + original_shape[1], :]
-                else:
-                    volume = volume[:, :, start:start + original_shape[2]]
+                end = start + original_shape[dim]
+                slices.append(slice(start, end))
+            else:
+                slices.append(slice(None))
         
-        # Pad if needed
-        pad_d = (original_shape[0] - volume.shape[0]) // 2
-        pad_h = (original_shape[1] - volume.shape[1]) // 2
-        pad_w = (original_shape[2] - volume.shape[2]) // 2
+        volume = volume[slices[0], slices[1], slices[2]]
         
-        result[
-            pad_d:pad_d + volume.shape[0],
-            pad_h:pad_h + volume.shape[1],
-            pad_w:pad_w + volume.shape[2]
-        ] = volume
+        # Pad if smaller
+        current_shape = volume.shape
+        if current_shape != original_shape:
+            pad_widths = []
+            for dim in range(3):
+                diff = original_shape[dim] - current_shape[dim]
+                pad_before = diff // 2
+                pad_after = diff - pad_before
+                pad_widths.append((pad_before, pad_after))
+            
+            volume = np.pad(volume, pad_widths, mode='constant', constant_values=0)
         
-        return result
+        return volume
 
 
 class NoAugmentation:
