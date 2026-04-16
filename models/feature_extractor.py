@@ -230,7 +230,7 @@ def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
         weights_path = f"{weights_dir}/medicalnet_{architecture}.pth"
         
         if os.path.exists(weights_path):
-            state_dict = torch.load(weights_path, map_location='cpu')
+            state_dict = torch.load(weights_path, map_location='cpu', weights_only=False)
             # Handle different state dict formats
             if 'state_dict' in state_dict:
                 state_dict = state_dict['state_dict']
