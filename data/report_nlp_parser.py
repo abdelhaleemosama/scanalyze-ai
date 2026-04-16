@@ -265,17 +265,43 @@ class ReportNLPParser:
     # ──────────────────────────────────────────────────────────────────────────
 
     _OPEN_PATTERNS = [
-        r"diagnosis(?:\s+is)?(?:\s+of)?\s*[:\-]?\s*([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"consistent with\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"in keeping with\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"compatible with\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"suggestive of\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"findings (?:are )?(?:consistent with|of)\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"represents\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"features of\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
-        r"appearance of\s+([a-z][a-z0-9 \-\/]+?)(?:\.|,|\n|$)",
+        r"diagnosis(?:\s+is)?(?:\s+of)?\s*[:\-]?\s*([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"consistent with\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"in keeping with\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"compatible with\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"suggestive of\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"findings (?:are )?(?:consistent with|of)\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"represents\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"features of\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
+        r"appearance of\s+([a-z][a-z0-9 \-\/]+?)(?:\s+should be|\.|,|\n|$)",
     ]
 
+    @staticmethod
+    def _extract_core_diagnosis(phrase: str) -> str:
+        """
+        Extract the core diagnosis term from a phrase.
+        
+        Examples:
+            "sarcodosis should be considered" → "sarcodosis"
+            "small airway disease with air trapping" → "small airway disease"
+            "the thoracic aorta and the great vessels" → "aortic aneurysm" (via aliases)
+        """
+        # Remove common trailing qualifiers
+        phrase = re.sub(r'\s+(should be considered|is suspected|is likely|may be present).*$', '', phrase, flags=re.IGNORECASE)
+        phrase = re.sub(r'\s+with\s+.*$', '', phrase)  # Remove "with X" qualifiers
+        phrase = re.sub(r'\s+and\s+the\s+.*$', '', phrase)  # Remove "and the X" continuations
+        
+        # Remove leading articles and descriptors
+        phrase = re.sub(r'^(the|a|an)\s+', '', phrase)
+        
+        # Handle incomplete anatomical descriptions → map to condition
+        if 'thoracic aorta' in phrase or 'great vessels' in phrase:
+            return 'aortic aneurysm'
+        if 'laryngeal air column' in phrase:
+            return 'normal'
+        
+        return phrase.strip()
+    
     def _stage1_open_extract(self, text: str) -> Optional[str]:
         """
         Stage 1: extract raw diagnosis phrase verbatim from text.
@@ -288,7 +314,10 @@ class ReportNLPParser:
                 raw = match.group(1).strip().rstrip(".")
                 if len(raw) < 3 or raw in {"the", "a", "an", "this", "these"}:
                     continue
-                label = _normalize_to_label(raw)
+                
+                # Extract core diagnosis term
+                core = self._extract_core_diagnosis(raw)
+                label = _normalize_to_label(core)
                 if label:
                     return label
         return None

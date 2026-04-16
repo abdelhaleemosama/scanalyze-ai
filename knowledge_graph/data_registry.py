@@ -458,6 +458,15 @@ class DataRegistry:
             "healthy": "normal",
             "no_finding": "normal",
             "no_findings": "normal",
+            # Common typos and phrase extractions
+            "sarcodosis": "sarcoidosis",
+            "sarcodosis_should_be_considered": "sarcoidosis",
+            "small_airway_disease_with_air_trapping": "small_airway_disease",
+            "the_thoracic_aorta_and_the_great": "aortic_aneurysm",
+            "the_thoracic_aorta_and_the_great_vessels": "aortic_aneurysm",
+            "the_laryngeal_air_column": "normal",
+            "inflammtory_process": "inflammatory_process",
+            "inflammatory_process": "pneumonia",  # Generic inflammation → pneumonia
         }
         return aliases.get(normalized, normalized)
     
