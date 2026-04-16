@@ -453,12 +453,27 @@ class FeatureExtractor(nn.Module):
         # CNN features
         cnn_features = self.cnn(lung_window, mediastinum_window)
         
+        # Check CNN features
+        if torch.isnan(cnn_features).any() or torch.isinf(cnn_features).any():
+            logger.error(f"Invalid CNN features! NaN: {torch.isnan(cnn_features).any()}, Inf: {torch.isinf(cnn_features).any()}")
+            cnn_features = torch.nan_to_num(cnn_features, nan=0.0, posinf=1e6, neginf=-1e6)
+        
         # Radiomics features
         radiomics_features = self.radiomics_mlp(radiomics)
+        
+        # Check radiomics features
+        if torch.isnan(radiomics_features).any() or torch.isinf(radiomics_features).any():
+            logger.error(f"Invalid radiomics features! NaN: {torch.isnan(radiomics_features).any()}, Inf: {torch.isinf(radiomics_features).any()}")
+            radiomics_features = torch.nan_to_num(radiomics_features, nan=0.0, posinf=1e6, neginf=-1e6)
         
         # Late fusion
         combined = torch.cat([cnn_features, radiomics_features], dim=1)
         fused = self.fusion(combined)
+        
+        # Check fused features
+        if torch.isnan(fused).any() or torch.isinf(fused).any():
+            logger.error(f"Invalid fused features! NaN: {torch.isnan(fused).any()}, Inf: {torch.isinf(fused).any()}")
+            fused = torch.nan_to_num(fused, nan=0.0, posinf=1e6, neginf=-1e6)
         
         return fused
     

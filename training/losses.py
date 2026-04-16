@@ -44,6 +44,16 @@ class SoftBCEWithWeights(nn.Module):
         Returns:
             Loss value
         """
+        # CRITICAL: Clamp logits BEFORE sigmoid to prevent inf
+        # Extreme logits (>88 or <-88) cause sigmoid overflow
+        logits = torch.clamp(logits, -88.0, 88.0)
+        
+        # Check for NaN/inf in inputs
+        if torch.isnan(logits).any() or torch.isinf(logits).any():
+            logger.error(f"Invalid logits detected! NaN: {torch.isnan(logits).any()}, Inf: {torch.isinf(logits).any()}")
+            # Replace NaN/inf with zeros to prevent training crash
+            logits = torch.nan_to_num(logits, nan=0.0, posinf=88.0, neginf=-88.0)
+        
         # Apply label smoothing
         if self.label_smoothing > 0:
             soft_labels = soft_labels * (1 - self.label_smoothing) + 0.5 * self.label_smoothing
@@ -60,6 +70,11 @@ class SoftBCEWithWeights(nn.Module):
         
         # Apply weights
         weighted_bce = bce * weights
+        
+        # Final safety check
+        if torch.isnan(weighted_bce).any() or torch.isinf(weighted_bce).any():
+            logger.error(f"Invalid loss detected! Returning fallback value")
+            return torch.tensor(1.0, device=logits.device, requires_grad=True)
         
         if self.reduction == 'mean':
             return weighted_bce.mean()

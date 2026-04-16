@@ -97,10 +97,10 @@ class Tier1TrainingConfig(TrainingConfig):
     """Tier 1 specific training config."""
     batch_size: int = 4
     epochs: int = 50
-    learning_rate: float = 5e-6  # Reduced from 1e-4 for stability with small dataset
+    learning_rate: float = 1e-6  # Further reduced from 5e-6 for numerical stability
     
     # Loss weights
-    finding_loss_weight: float = 1.0
+    finding_loss_weight: float = 0.5  # Reduced from 1.0 to prevent finding loss dominance
     diagnosis_loss_weight: float = 1.0
     
     # Augmentation

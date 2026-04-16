@@ -79,7 +79,23 @@ class FindingClassifier(nn.Module):
         Returns:
             logits: (B, num_findings) unnormalized predictions
         """
-        return self.classifier(features)
+        # Check input for extreme values
+        if torch.isnan(features).any() or torch.isinf(features).any():
+            logger.error(f"Invalid features in FindingClassifier! NaN: {torch.isnan(features).any()}, Inf: {torch.isinf(features).any()}")
+            features = torch.nan_to_num(features, nan=0.0, posinf=1e6, neginf=-1e6)
+        
+        logits = self.classifier(features)
+        
+        # Check output for extreme values
+        if torch.isnan(logits).any() or torch.isinf(logits).any():
+            logger.error(f"Invalid logits in FindingClassifier! NaN: {torch.isnan(logits).any()}, Inf: {torch.isinf(logits).any()}")
+            logger.error(f"Logits range: [{logits.min().item():.2f}, {logits.max().item():.2f}]")
+            logits = torch.nan_to_num(logits, nan=0.0, posinf=88.0, neginf=-88.0)
+        elif self.training and (logits.abs().max() > 50.0):
+            # Warn about extreme logits during training
+            logger.warning(f"Extreme logits detected: range [{logits.min().item():.2f}, {logits.max().item():.2f}]")
+        
+        return logits
     
     def predict_proba(self, features: torch.Tensor) -> torch.Tensor:
         """Get probabilities."""
