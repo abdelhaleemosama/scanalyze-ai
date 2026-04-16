@@ -242,6 +242,8 @@ def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
             spatial_dims=3,
             n_input_channels=1,  # MONAI requirement
             feed_forward=False,  # MONAI requirement for pretrained weights
+            shortcut_type='B',  # Required for MedicalNet pretrained
+            bias_downsample=False,  # Required for MedicalNet pretrained
             num_classes=1000
         )
         
