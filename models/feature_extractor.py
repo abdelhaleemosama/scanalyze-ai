@@ -223,7 +223,53 @@ def resnet18_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
 
 
 def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
-    """Load MedicalNet pretrained weights if available."""
+    """
+    Load pretrained weights for 3D ResNet.
+    
+    Tries in order:
+    1. MONAI pretrained weights (recommended, auto-downloads)
+    2. MedicalNet weights (if manually downloaded)
+    3. Random initialization (fallback)
+    """
+    # Try MONAI first (recommended)
+    try:
+        from monai.networks.nets import resnet50 as monai_resnet50
+        logger.info("Attempting to load MONAI pretrained weights...")
+        
+        # Load MONAI pretrained model
+        monai_model = monai_resnet50(
+            pretrained=True,
+            spatial_dims=3,
+            n_input_channels=1,
+            num_classes=1000  # ImageNet classes
+        )
+        
+        # Transfer weights to our model
+        monai_dict = monai_model.state_dict()
+        model_dict = model.state_dict()
+        
+        # Match and transfer compatible layers
+        pretrained_dict = {}
+        for k, v in monai_dict.items():
+            # Map MONAI layer names to our model
+            our_key = k
+            if our_key in model_dict and v.shape == model_dict[our_key].shape:
+                pretrained_dict[our_key] = v
+        
+        if pretrained_dict:
+            model_dict.update(pretrained_dict)
+            model.load_state_dict(model_dict)
+            logger.info(f"✓ Loaded MONAI pretrained weights: {len(pretrained_dict)}/{len(model_dict)} layers")
+            return
+        else:
+            logger.warning("MONAI weights shape mismatch, trying MedicalNet...")
+            
+    except ImportError:
+        logger.info("MONAI not installed, trying MedicalNet weights...")
+    except Exception as e:
+        logger.warning(f"MONAI weight loading failed: {e}, trying MedicalNet...")
+    
+    # Fallback to MedicalNet weights
     try:
         import os
         weights_dir = os.environ.get('MEDICALNET_WEIGHTS_DIR', './weights')
@@ -244,11 +290,12 @@ def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
                             if k in model_dict and v.shape == model_dict[k].shape}
             model_dict.update(pretrained_dict)
             model.load_state_dict(model_dict)
-            logger.info(f"Loaded MedicalNet weights: {len(pretrained_dict)}/{len(model_dict)} layers")
+            logger.info(f"✓ Loaded MedicalNet weights: {len(pretrained_dict)}/{len(model_dict)} layers")
         else:
             logger.warning(f"MedicalNet weights not found at {weights_path}, using random init")
     except Exception as e:
         logger.warning(f"Failed to load MedicalNet weights: {e}")
+        logger.warning("Using random initialization - training may be unstable with small datasets")
 
 
 class DualPathCNN(nn.Module):
