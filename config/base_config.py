@@ -76,7 +76,7 @@ class TrainingConfig:
     # Optimization
     optimizer: str = "adamw"
     weight_decay: float = 1e-5
-    gradient_clip: float = 1.0
+    gradient_clip: float = 5.0  # Increased from 1.0 for stability with large losses
     
     # Learning rate scheduling
     scheduler: str = "cosine"

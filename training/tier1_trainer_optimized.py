@@ -411,12 +411,17 @@ class OptimizedTier1Trainer(OptimizedTrainer):
                 if self.mixed_precision:
                     self.scaler.unscale_(self.optimizer)
                     if gradient_clip > 0:
+                        # Clip gradients BEFORE checking for NaN
                         torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                 else:
                     if gradient_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
+                        # Clip gradients BEFORE optimizer step
+                        grad_norm = torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
+                        # Log if gradients were clipped
+                        if grad_norm > gradient_clip:
+                            logger.debug(f"Clipped gradients: {grad_norm:.2f} → {gradient_clip}")
                     self.optimizer.step()
                 
                 self.optimizer.zero_grad()
