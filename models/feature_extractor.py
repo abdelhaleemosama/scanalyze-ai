@@ -412,12 +412,14 @@ class FeatureExtractor(nn.Module):
         )
         
         # MLP for radiomics features
-        self.radiomics_mlp = nn.Sequential(
-            nn.Linear(radiomics_input_dim, radiomics_hidden_dim),
-            nn.ReLU(inplace=True),
-            nn.Dropout(dropout),
-            nn.Linear(radiomics_hidden_dim, radiomics_output_dim),
-            nn.ReLU(inplace=True),
+        from .radiomics_mlp import RadiomicsMLP
+        self.radiomics_mlp = RadiomicsMLP(
+            input_dim=radiomics_input_dim,
+            hidden_dims=[radiomics_hidden_dim],
+            output_dim=radiomics_output_dim,
+            dropout=dropout,
+            batch_norm=True,
+            input_norm=True,  # Critical for extreme radiomics values
         )
         
         # Late fusion
