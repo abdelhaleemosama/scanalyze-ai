@@ -44,15 +44,23 @@ class SoftBCEWithWeights(nn.Module):
         Returns:
             Loss value
         """
+        # Check for NaN/inf in inputs BEFORE clamping
+        if torch.isnan(logits).any() or torch.isinf(logits).any():
+            logger.error(f"Invalid logits detected BEFORE clamping!")
+            logger.error(f"  NaN count: {torch.isnan(logits).sum().item()}")
+            logger.error(f"  Inf count: {torch.isinf(logits).sum().item()}")
+            logger.error(f"  Logits range: [{logits[~torch.isnan(logits) & ~torch.isinf(logits)].min().item():.2f}, {logits[~torch.isnan(logits) & ~torch.isinf(logits)].max().item():.2f}]")
+            # Replace NaN/inf with zeros to prevent training crash
+            logits = torch.nan_to_num(logits, nan=0.0, posinf=88.0, neginf=-88.0)
+        
+        # Log extreme logits (even if not inf)
+        logit_max = logits.abs().max().item()
+        if logit_max > 50.0:
+            logger.warning(f"Extreme logits detected: max abs value = {logit_max:.2f}")
+        
         # CRITICAL: Clamp logits BEFORE sigmoid to prevent inf
         # Extreme logits (>88 or <-88) cause sigmoid overflow
         logits = torch.clamp(logits, -88.0, 88.0)
-        
-        # Check for NaN/inf in inputs
-        if torch.isnan(logits).any() or torch.isinf(logits).any():
-            logger.error(f"Invalid logits detected! NaN: {torch.isnan(logits).any()}, Inf: {torch.isinf(logits).any()}")
-            # Replace NaN/inf with zeros to prevent training crash
-            logits = torch.nan_to_num(logits, nan=0.0, posinf=88.0, neginf=-88.0)
         
         # Apply label smoothing
         if self.label_smoothing > 0:

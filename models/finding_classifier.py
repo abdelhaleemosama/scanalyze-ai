@@ -81,19 +81,25 @@ class FindingClassifier(nn.Module):
         """
         # Check input for extreme values
         if torch.isnan(features).any() or torch.isinf(features).any():
-            logger.error(f"Invalid features in FindingClassifier! NaN: {torch.isnan(features).any()}, Inf: {torch.isinf(features).any()}")
+            logger.error(f"Invalid features in FindingClassifier!")
+            logger.error(f"  NaN count: {torch.isnan(features).sum().item()}")
+            logger.error(f"  Inf count: {torch.isinf(features).sum().item()}")
             features = torch.nan_to_num(features, nan=0.0, posinf=1e6, neginf=-1e6)
         
         logits = self.classifier(features)
         
         # Check output for extreme values
         if torch.isnan(logits).any() or torch.isinf(logits).any():
-            logger.error(f"Invalid logits in FindingClassifier! NaN: {torch.isnan(logits).any()}, Inf: {torch.isinf(logits).any()}")
-            logger.error(f"Logits range: [{logits.min().item():.2f}, {logits.max().item():.2f}]")
+            logger.error(f"Invalid logits in FindingClassifier!")
+            logger.error(f"  NaN count: {torch.isnan(logits).sum().item()}")
+            logger.error(f"  Inf count: {torch.isinf(logits).sum().item()}")
+            logger.error(f"  Logits range (valid values): [{logits[~torch.isnan(logits) & ~torch.isinf(logits)].min().item():.2f}, {logits[~torch.isnan(logits) & ~torch.isinf(logits)].max().item():.2f}]")
             logits = torch.nan_to_num(logits, nan=0.0, posinf=88.0, neginf=-88.0)
-        elif self.training and (logits.abs().max() > 50.0):
-            # Warn about extreme logits during training
-            logger.warning(f"Extreme logits detected: range [{logits.min().item():.2f}, {logits.max().item():.2f}]")
+        elif self.training:
+            # Log logit statistics during training
+            logit_max = logits.abs().max().item()
+            if logit_max > 50.0:
+                logger.warning(f"Extreme logits in FindingClassifier: max abs = {logit_max:.2f}, mean = {logits.mean().item():.2f}, std = {logits.std().item():.2f}")
         
         return logits
     
