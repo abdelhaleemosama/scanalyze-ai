@@ -236,30 +236,37 @@ def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
         from monai.networks.nets import resnet50 as monai_resnet50
         logger.info("Attempting to load MONAI pretrained weights...")
         
-        # Load MONAI pretrained model
+        # Load MONAI pretrained model with correct parameters
         monai_model = monai_resnet50(
             pretrained=True,
             spatial_dims=3,
-            n_input_channels=1,
-            num_classes=1000  # ImageNet classes
+            n_input_channels=1,  # MONAI requirement
+            feed_forward=False,  # MONAI requirement for pretrained weights
+            num_classes=1000
         )
         
         # Transfer weights to our model
         monai_dict = monai_model.state_dict()
         model_dict = model.state_dict()
         
-        # Match and transfer compatible layers
+        # Match and transfer compatible layers (skip first conv if channel mismatch)
         pretrained_dict = {}
         for k, v in monai_dict.items():
-            # Map MONAI layer names to our model
             our_key = k
-            if our_key in model_dict and v.shape == model_dict[our_key].shape:
-                pretrained_dict[our_key] = v
+            if our_key in model_dict:
+                # Skip first conv layer if input channels don't match
+                if 'conv1.weight' in k and v.shape[1] != model_dict[our_key].shape[1]:
+                    logger.info(f"Skipping {k} due to channel mismatch: {v.shape} vs {model_dict[our_key].shape}")
+                    continue
+                # Transfer if shapes match
+                if v.shape == model_dict[our_key].shape:
+                    pretrained_dict[our_key] = v
         
         if pretrained_dict:
             model_dict.update(pretrained_dict)
             model.load_state_dict(model_dict)
             logger.info(f"✓ Loaded MONAI pretrained weights: {len(pretrained_dict)}/{len(model_dict)} layers")
+            logger.info("  Note: First conv layer initialized randomly due to channel mismatch (expected)")
             return
         else:
             logger.warning("MONAI weights shape mismatch, trying MedicalNet...")
