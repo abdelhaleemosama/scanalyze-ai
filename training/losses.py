@@ -66,38 +66,19 @@ class SoftBCEWithWeights(nn.Module):
         if self.label_smoothing > 0:
             soft_labels = soft_labels * (1 - self.label_smoothing) + 0.5 * self.label_smoothing
         
-        # Sigmoid to get probabilities
-        probs = torch.sigmoid(logits)
-        
-        # Check sigmoid output
-        if torch.isnan(probs).any() or torch.isinf(probs).any():
-            print(f"⚠️  Sigmoid produced NaN/inf!")
-            print(f"   Logits range: [{logits.min().item():.2f}, {logits.max().item():.2f}]")
-            probs = torch.nan_to_num(probs, nan=0.5, posinf=1.0, neginf=0.0)
-        
-        # Clamp for numerical stability
-        probs = torch.clamp(probs, 1e-7, 1 - 1e-7)
-        soft_labels = torch.clamp(soft_labels, 1e-7, 1 - 1e-7)
-        
-        # BCE with soft labels
-        bce = -soft_labels * torch.log(probs) - (1 - soft_labels) * torch.log(1 - probs)
-        
-        # Check BCE before weighting
-        if torch.isnan(bce).any() or torch.isinf(bce).any():
-            print(f"⚠️  BCE has NaN/inf BEFORE weighting!")
-            print(f"   Probs range: [{probs.min().item():.6f}, {probs.max().item():.6f}]")
-            print(f"   Labels range: [{soft_labels.min().item():.6f}, {soft_labels.max().item():.6f}]")
-            print(f"   NaN in BCE: {torch.isnan(bce).sum().item()}/{bce.numel()}")
-            print(f"   Inf in BCE: {torch.isinf(bce).sum().item()}/{bce.numel()}")
-            # Replace invalid values
-            bce = torch.nan_to_num(bce, nan=0.0, posinf=10.0, neginf=0.0)
+        # Use F.binary_cross_entropy_with_logits for numerical stability
+        # This is more stable than sigmoid + log because it uses log-sum-exp trick
+        bce = F.binary_cross_entropy_with_logits(logits, soft_labels, reduction='none')
         
         # Apply weights
         weighted_bce = bce * weights
         
         # Final safety check
         if torch.isnan(weighted_bce).any() or torch.isinf(weighted_bce).any():
-            print(f"⚠️  Weighted BCE has NaN/inf!")
+            print(f"⚠️  Weighted BCE has NaN/inf after using binary_cross_entropy_with_logits!")
+            print(f"   This should not happen - investigating...")
+            print(f"   Logits range: [{logits.min().item():.2f}, {logits.max().item():.2f}]")
+            print(f"   Labels range: [{soft_labels.min().item():.6f}, {soft_labels.max().item():.6f}]")
             print(f"   Weights range: [{weights.min().item():.6f}, {weights.max().item():.6f}]")
             return torch.tensor(1.0, device=logits.device, requires_grad=True)
         
