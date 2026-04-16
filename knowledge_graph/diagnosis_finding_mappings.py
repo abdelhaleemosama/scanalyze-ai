@@ -213,6 +213,22 @@ CURATED_DIAGNOSIS_TO_FINDINGS: Dict[str, Dict[str, float]] = {
         "consolidation": 0.30,
     },
     
+    "aortic_aneurysm": {
+        "aortic_aneurysm": 1.0,
+        "mediastinal_mass": 0.60,
+        "cardiomegaly": 0.30,
+    },
+    
+    # ==================== SMALL AIRWAY DISEASES ====================
+    "small_airway_disease": {
+        "air_trapping": 0.90,
+        "mosaic_attenuation": 0.75,
+        "centrilobular_nodules": 0.50,
+        "tree_in_bud": 0.45,
+        "bronchiectasis": 0.40,
+        "peribronchial_thickening": 0.55,
+    },
+    
     # ==================== NORMAL ====================
     "normal": {
         # All findings should be absent/low
