@@ -21,6 +21,7 @@ class RadiomicsMLP(nn.Module):
         dropout: float = 0.3,
         activation: str = "relu",
         batch_norm: bool = True,
+        input_norm: bool = True,
     ):
         """
         Initialize the MLP.
@@ -32,11 +33,15 @@ class RadiomicsMLP(nn.Module):
             dropout: Dropout probability
             activation: Activation function ('relu', 'leaky_relu', 'gelu')
             batch_norm: Whether to use batch normalization
+            input_norm: Whether to normalize input features (critical for radiomics!)
         """
         super().__init__()
         
         if hidden_dims is None:
             hidden_dims = [512]
+        
+        # Input normalization layer (critical for radiomics with extreme values)
+        self.input_norm = nn.LayerNorm(input_dim) if input_norm else nn.Identity()
         
         # Build layers
         layers = []
@@ -93,4 +98,6 @@ class RadiomicsMLP(nn.Module):
         Returns:
             Output features (B, output_dim)
         """
+        # Normalize input to handle extreme radiomics values
+        x = self.input_norm(x)
         return self.mlp(x)
