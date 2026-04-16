@@ -95,7 +95,7 @@ class TrainingConfig:
 @dataclass
 class Tier1TrainingConfig(TrainingConfig):
     """Tier 1 specific training config."""
-    batch_size: int = 2  # Reduced from 4 for more updates per epoch (14 samples → 7 batches)
+    batch_size: int = 6  # Reverted from 2 - works better with current LR
     epochs: int = 50
     learning_rate: float = 1e-6  # Further reduced from 5e-6 for numerical stability
     
