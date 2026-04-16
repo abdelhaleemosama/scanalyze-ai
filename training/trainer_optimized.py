@@ -448,12 +448,21 @@ class OptimizedTrainer:
             
             # Update weights (considering accumulation)
             if (batch_idx + 1) % self.gradient_accumulation_steps == 0 or (batch_idx + 1) == num_batches:
+                # Get gradient clip value - try tier1/tier2 config first, then top-level
+                gradient_clip = 1.0  # default
+                if hasattr(self.config, 'tier1') and hasattr(self.config.tier1, 'gradient_clip'):
+                    gradient_clip = self.config.tier1.gradient_clip
+                elif hasattr(self.config, 'tier2') and hasattr(self.config.tier2, 'gradient_clip'):
+                    gradient_clip = self.config.tier2.gradient_clip
+                elif hasattr(self.config, 'gradient_clip'):
+                    gradient_clip = self.config.gradient_clip
+                
                 if self.mixed_precision:
                     self.scaler.unscale_(self.optimizer)
                     
                     # Gradient clipping
-                    if hasattr(self.config, 'gradient_clip') and self.config.gradient_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
+                    if gradient_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
                     
                     # OPTIMIZATION 8: Gradient NaN check
                     if not self.nan_detector.check_gradients(self.model):
@@ -464,8 +473,8 @@ class OptimizedTrainer:
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                 else:
-                    if hasattr(self.config, 'gradient_clip') and self.config.gradient_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
+                    if gradient_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
                     self.optimizer.step()
                 
                 self.optimizer.zero_grad()

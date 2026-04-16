@@ -405,15 +405,18 @@ class OptimizedTier1Trainer(OptimizedTrainer):
             
             # Update weights
             if (batch_idx + 1) % self.gradient_accumulation_steps == 0 or (batch_idx + 1) == total_batches:
+                # Get gradient clip value from tier1 config
+                gradient_clip = getattr(self.config.tier1, 'gradient_clip', 1.0)
+                
                 if self.mixed_precision:
                     self.scaler.unscale_(self.optimizer)
-                    if hasattr(self.config, 'gradient_clip') and self.config.gradient_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
+                    if gradient_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
                 else:
-                    if hasattr(self.config, 'gradient_clip') and self.config.gradient_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), self.config.gradient_clip)
+                    if gradient_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
                     self.optimizer.step()
                 
                 self.optimizer.zero_grad()
