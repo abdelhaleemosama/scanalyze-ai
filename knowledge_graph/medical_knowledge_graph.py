@@ -63,6 +63,9 @@ _DIAGNOSIS_SEARCH_TERMS: Dict[str, List[str]] = {
     "pleural_effusion":   ["pleural effusion"],
     "pulmonary_embolism": ["pulmonary embolism"],
     "sarcoidosis":        ["sarcoidosis", "pulmonary sarcoidosis"],
+    "aortic_aneurysm":    ["aortic aneurysm", "thoracic aortic aneurysm"],
+    "small_airway_disease": ["small airway disease", "bronchiolitis", "air trapping"],
+    "inflammatory_process": ["pneumonia", "lung inflammation", "pulmonary inflammation"],
     "normal":             [],  # no phenotype associations for normal
 }
 
@@ -319,7 +322,19 @@ class MedicalKnowledgeGraph:
             return self.cache[cache_key]
 
         result: Dict[str, float] = {}
-        search_terms = _DIAGNOSIS_SEARCH_TERMS.get(diagnosis, [diagnosis.replace("_", " ")])
+        
+        # Get search terms: use curated list if available, otherwise generate automatically
+        if diagnosis in _DIAGNOSIS_SEARCH_TERMS:
+            search_terms = _DIAGNOSIS_SEARCH_TERMS[diagnosis]
+        else:
+            # Automatic fallback: generate multiple search variations
+            base_term = diagnosis.replace("_", " ")
+            search_terms = [
+                base_term,  # e.g., "aortic aneurysm"
+                f"pulmonary {base_term}",  # e.g., "pulmonary aortic aneurysm"
+                f"{base_term} disease",  # e.g., "aortic aneurysm disease"
+            ]
+            logger.debug(f"Auto-generated search terms for '{diagnosis}': {search_terms}")
 
         for term in search_terms:
             # Step 1: search for the disease term in HPO
@@ -411,7 +426,19 @@ class MedicalKnowledgeGraph:
             return self.cache[cache_key]
 
         result: Dict[str, float] = {}
-        search_terms = _DIAGNOSIS_SEARCH_TERMS.get(diagnosis, [diagnosis.replace("_", " ")])
+        
+        # Get search terms: use curated list if available, otherwise generate automatically
+        if diagnosis in _DIAGNOSIS_SEARCH_TERMS:
+            search_terms = _DIAGNOSIS_SEARCH_TERMS[diagnosis]
+        else:
+            # Automatic fallback: generate multiple search variations
+            base_term = diagnosis.replace("_", " ")
+            search_terms = [
+                base_term,
+                f"pulmonary {base_term}",
+                f"{base_term} disease",
+            ]
+            logger.debug(f"Auto-generated search terms for '{diagnosis}': {search_terms}")
 
         for term in search_terms:
             # Step 1: search for disease entity
