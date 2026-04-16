@@ -84,8 +84,8 @@ class TrainingConfig:
     min_lr: float = 1e-7
     
     # Early stopping
-    patience: int = 10
-    min_delta: float = 1e-4
+    patience: int = 20  # Increased from 10 for small dataset with noisy validation
+    min_delta: float = 0.01  # Increased from 1e-4 to require meaningful improvement
     
     # Checkpointing
     save_every: int = 5
@@ -95,7 +95,7 @@ class TrainingConfig:
 @dataclass
 class Tier1TrainingConfig(TrainingConfig):
     """Tier 1 specific training config."""
-    batch_size: int = 4
+    batch_size: int = 2  # Reduced from 4 for more updates per epoch (14 samples → 7 batches)
     epochs: int = 50
     learning_rate: float = 1e-6  # Further reduced from 5e-6 for numerical stability
     
