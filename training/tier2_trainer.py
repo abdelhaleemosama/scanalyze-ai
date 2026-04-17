@@ -193,6 +193,10 @@ class Tier2Trainer(Trainer):
         if hasattr(self, 'registry') and self.registry is not None:
             checkpoint['registry_state'] = self.registry.to_dict()
         
+        # Save tokenizer name if available (for inference)
+        if hasattr(self, 'tokenizer_name') and self.tokenizer_name is not None:
+            checkpoint['tokenizer_name'] = self.tokenizer_name
+        
         path = self.checkpoint_dir / filename
         torch.save(checkpoint, path)
         logger.info(f"Saved Tier 2 checkpoint: {path}")

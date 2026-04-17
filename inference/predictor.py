@@ -9,9 +9,15 @@ import logging
 
 from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner, ReportGenerator
 from preprocessing import Preprocessor
-from data.tokenizer import ReportTokenizer
 from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
 from knowledge_graph.data_registry import DataRegistry
+
+try:
+    from transformers import AutoTokenizer
+    HF_AVAILABLE = True
+except ImportError:
+    HF_AVAILABLE = False
+    from data.tokenizer import ReportTokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +35,7 @@ class Predictor:
         diagnosis_reasoner: DiagnosisReasoner,
         report_generator: Optional[ReportGenerator] = None,
         preprocessor: Optional[Preprocessor] = None,
-        tokenizer: Optional[ReportTokenizer] = None,
+        tokenizer = None,
         registry: Optional[DataRegistry] = None,
         device: str = 'cuda',
         finding_threshold: float = 0.5,
@@ -140,7 +146,17 @@ class Predictor:
                 num_beams=num_beams,
             )
             
-            report_text = self.tokenizer.decode(report_ids[0].cpu().numpy())
+            # Decode using HuggingFace or custom tokenizer
+            if hasattr(self.tokenizer, 'decode') and callable(self.tokenizer.decode):
+                # HuggingFace tokenizer
+                if isinstance(report_ids, torch.Tensor):
+                    report_text = self.tokenizer.decode(report_ids[0].cpu().tolist(), skip_special_tokens=True)
+                else:
+                    report_text = self.tokenizer.decode(report_ids[0], skip_special_tokens=True)
+            else:
+                # Custom tokenizer
+                report_text = self.tokenizer.decode(report_ids[0].cpu().numpy())
+            
             results['generated_report'] = report_text
             results['attention_weights'] = attention
         
@@ -295,10 +311,45 @@ def load_model_for_inference(
     logger.info(f"Loaded model from {checkpoint_path}")
     
     # Create preprocessor
-    preprocessor = Preprocessor(config.data)
+    preprocessor = Preprocessor(
+        target_spacing=tuple(config.data.target_spacing),
+        target_shape=(
+            config.data.num_slices,
+            config.data.slice_height,
+            config.data.slice_width,
+        ),
+        radiomics_dim=config.data.radiomics_features_dim,
+        extract_radiomics=True,
+    )
     
-    # Create tokenizer
-    tokenizer = ReportTokenizer(vocab_file=config.data.vocab_file)
+    # Load tokenizer - prefer saved tokenizer info from checkpoint
+    tokenizer = None
+    if 'tokenizer_name' in checkpoint:
+        tokenizer_name = checkpoint['tokenizer_name']
+        logger.info(f"Loading tokenizer from checkpoint: {tokenizer_name}")
+        try:
+            if HF_AVAILABLE:
+                tokenizer = AutoTokenizer.from_pretrained(tokenizer_name)
+                logger.info(f"Loaded HuggingFace tokenizer: {tokenizer_name} (vocab_size={tokenizer.vocab_size})")
+            else:
+                logger.warning("transformers library not available, falling back to custom tokenizer")
+        except Exception as e:
+            logger.warning(f"Failed to load tokenizer {tokenizer_name}: {e}")
+    
+    # Fallback to Bio_ClinicalBERT (default for Tier 2)
+    if tokenizer is None and HF_AVAILABLE:
+        try:
+            tokenizer = AutoTokenizer.from_pretrained("emilyalsentzer/Bio_ClinicalBERT")
+            logger.info("Loaded default Bio_ClinicalBERT tokenizer")
+        except Exception as e:
+            logger.warning(f"Failed to load Bio_ClinicalBERT: {e}")
+    
+    # Final fallback to custom tokenizer
+    if tokenizer is None:
+        logger.warning("Using custom ReportTokenizer - report generation may not work correctly")
+        from data.tokenizer import ReportTokenizer
+        vocab_file = getattr(config.data, 'vocab_file', None)
+        tokenizer = ReportTokenizer(vocab_path=vocab_file) if vocab_file else ReportTokenizer()
     
     return Predictor(
         feature_extractor=feature_extractor,

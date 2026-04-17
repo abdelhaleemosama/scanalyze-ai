@@ -499,6 +499,15 @@ def run_tier2_training(args, config, logger):
     from training import create_tier2_trainer
     trainer = create_tier2_trainer(config, tier1_checkpoint=tier1_checkpoint, device=device)
     trainer.registry = registry
+    
+    # Store tokenizer name for inference
+    if hasattr(tokenizer, 'name_or_path'):
+        trainer.tokenizer_name = tokenizer.name_or_path
+    elif hasattr(tokenizer, 'init_kwargs') and 'name_or_path' in tokenizer.init_kwargs:
+        trainer.tokenizer_name = tokenizer.init_kwargs['name_or_path']
+    else:
+        trainer.tokenizer_name = "emilyalsentzer/Bio_ClinicalBERT"  # Default
+    logger.info(f"Tokenizer name for checkpoint: {trainer.tokenizer_name}")
 
     if args.resume:
         trainer.load_checkpoint(args.resume)
