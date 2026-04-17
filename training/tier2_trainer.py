@@ -287,7 +287,7 @@ def create_tier2_trainer(
     
     # Load Tier 1 checkpoint if provided
     if tier1_checkpoint:
-        checkpoint = torch.load(tier1_checkpoint, map_location=device)
+        checkpoint = torch.load(tier1_checkpoint, map_location=device, weights_only=False)
         feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
         finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
