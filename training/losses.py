@@ -288,8 +288,9 @@ class CombinedLoss(nn.Module):
         # Report loss (if applicable)
         if report_logits is not None and report_targets is not None:
             # Reshape for cross entropy: (B*L, V) and (B*L)
-            report_logits_flat = report_logits.view(-1, report_logits.size(-1))
-            report_targets_flat = report_targets.view(-1)
+            # Use reshape() instead of view() for non-contiguous tensors
+            report_logits_flat = report_logits.reshape(-1, report_logits.size(-1))
+            report_targets_flat = report_targets.reshape(-1)
             losses['report_loss'] = self.report_loss_fn(report_logits_flat, report_targets_flat)
         else:
             losses['report_loss'] = torch.tensor(0.0, device=finding_logits.device)
