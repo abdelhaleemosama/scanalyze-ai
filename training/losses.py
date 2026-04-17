@@ -287,19 +287,61 @@ class CombinedLoss(nn.Module):
         
         # Report loss (if applicable)
         if report_logits is not None and report_targets is not None:
+            # Check for invalid inputs
+            if torch.isnan(report_logits).any() or torch.isinf(report_logits).any():
+                print(f"⚠️  Invalid report_logits detected!")
+                print(f"   NaN: {torch.isnan(report_logits).sum().item()}, Inf: {torch.isinf(report_logits).sum().item()}")
+                report_logits = torch.nan_to_num(report_logits, nan=0.0, posinf=88.0, neginf=-88.0)
+            
+            if torch.isnan(report_targets).any() or (report_targets < 0).any():
+                print(f"⚠️  Invalid report_targets detected!")
+                print(f"   NaN: {torch.isnan(report_targets).sum().item()}, Negative: {(report_targets < 0).sum().item()}")
+                # Replace invalid targets with pad token
+                report_targets = torch.where(
+                    torch.isnan(report_targets) | (report_targets < 0),
+                    torch.tensor(self.report_loss_fn.ignore_index, device=report_targets.device),
+                    report_targets
+                )
+            
             # Reshape for cross entropy: (B*L, V) and (B*L)
             # Use reshape() instead of view() for non-contiguous tensors
             report_logits_flat = report_logits.reshape(-1, report_logits.size(-1))
-            report_targets_flat = report_targets.reshape(-1)
-            losses['report_loss'] = self.report_loss_fn(report_logits_flat, report_targets_flat)
+            report_targets_flat = report_targets.reshape(-1).long()  # Ensure long type for CE loss
+            
+            # Compute loss
+            report_loss = self.report_loss_fn(report_logits_flat, report_targets_flat)
+            
+            # Check if loss is valid
+            if torch.isnan(report_loss) or torch.isinf(report_loss):
+                print(f"⚠️  Report loss is NaN/Inf! Using fallback value 0.0")
+                print(f"   Logits range: [{report_logits_flat.min().item():.2f}, {report_logits_flat.max().item():.2f}]")
+                print(f"   Targets unique: {torch.unique(report_targets_flat).tolist()}")
+                losses['report_loss'] = torch.tensor(0.0, device=finding_logits.device)
+            else:
+                losses['report_loss'] = report_loss
         else:
             losses['report_loss'] = torch.tensor(0.0, device=finding_logits.device)
         
         # Total loss
-        losses['total_loss'] = (
+        total = (
             self.finding_loss_weight * losses['finding_loss'] +
             self.diagnosis_loss_weight * losses['diagnosis_loss'] +
             self.report_loss_weight * losses['report_loss']
         )
+        
+        # Final safety check for total loss
+        if torch.isnan(total) or torch.isinf(total):
+            print(f"⚠️  Total loss is NaN/Inf!")
+            print(f"   finding_loss: {losses['finding_loss'].item():.4f}")
+            print(f"   diagnosis_loss: {losses['diagnosis_loss'].item():.4f}")
+            print(f"   report_loss: {losses['report_loss'].item():.4f}")
+            # Use only the valid losses
+            total = (
+                self.finding_loss_weight * losses['finding_loss'] +
+                self.diagnosis_loss_weight * losses['diagnosis_loss']
+            )
+            print(f"   Using fallback total (without report): {total.item():.4f}")
+        
+        losses['total_loss'] = total
         
         return losses
