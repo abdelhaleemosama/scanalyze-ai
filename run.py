@@ -434,12 +434,27 @@ def run_tier2_training(args, config, logger):
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
 
+    # Create tokenizer for report generation
+    from data import ReportTokenizer
+    tokenizer = ReportTokenizer()
+    logger.info(f"Created tokenizer with vocab size: {tokenizer.vocab_size}")
+
     # Tier2Dataset expects data_dir to contain preprocessed/ and reports/ directly
     train_dataset = Tier2Dataset(
-        data_dir=str(data_dir), split="train", transform=train_transform, registry=registry,
+        data_dir=str(data_dir), 
+        split="train", 
+        transform=train_transform, 
+        tokenizer=tokenizer,
+        max_report_length=config.model.max_report_length,
+        registry=registry,
     )
     val_dataset = Tier2Dataset(
-        data_dir=str(data_dir), split="val", transform=val_transform, registry=registry,
+        data_dir=str(data_dir), 
+        split="val", 
+        transform=val_transform, 
+        tokenizer=tokenizer,
+        max_report_length=config.model.max_report_length,
+        registry=registry,
     )
     logger.info(f"Train: {len(train_dataset)} samples, Val: {len(val_dataset)} samples")
 
