@@ -18,7 +18,7 @@ NEW: Optimized trainers with all 11 improvements:
 from .losses import SoftBCEWithWeights, HybridFindingLoss, CombinedLoss
 from .trainer import Trainer
 from .tier1_trainer import Tier1Trainer
-from .tier2_trainer import Tier2Trainer
+from .tier2_trainer import Tier2Trainer, create_tier2_trainer
 
 # New optimized trainers
 from .trainer_optimized import (
@@ -43,6 +43,7 @@ __all__ = [
     'Trainer',
     'Tier1Trainer',
     'Tier2Trainer',
+    'create_tier2_trainer',
     # Optimized trainers
     'OptimizedTrainer',
     'OptimizedTier1Trainer',
