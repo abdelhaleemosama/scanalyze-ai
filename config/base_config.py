@@ -62,7 +62,7 @@ class ModelConfig:
     decoder_ff_dim: int = 2048
     decoder_dropout: float = 0.1
     max_report_length: int = 512
-    vocab_size: int = 30522  # BERT vocab size
+    vocab_size: int = 30522  # BERT/BioClinicalBERT vocab size
 
 
 @dataclass

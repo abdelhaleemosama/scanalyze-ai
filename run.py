@@ -434,10 +434,21 @@ def run_tier2_training(args, config, logger):
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
 
-    # Create tokenizer for report generation
-    from data import ReportTokenizer
-    tokenizer = ReportTokenizer()
-    logger.info(f"Created tokenizer with vocab size: {tokenizer.vocab_size}")
+    # Create tokenizer for report generation - use pretrained medical model
+    from transformers import AutoTokenizer
+    try:
+        # Try BioClinicalBERT (medical domain)
+        tokenizer = AutoTokenizer.from_pretrained("emilyalsentzer/Bio_ClinicalBERT")
+        logger.info(f"Loaded Bio_ClinicalBERT tokenizer with vocab size: {tokenizer.vocab_size}")
+    except Exception as e:
+        logger.warning(f"Failed to load Bio_ClinicalBERT: {e}")
+        try:
+            # Fallback to BERT base
+            tokenizer = AutoTokenizer.from_pretrained("bert-base-uncased")
+            logger.info(f"Loaded BERT tokenizer with vocab size: {tokenizer.vocab_size}")
+        except Exception as e2:
+            logger.error(f"Failed to load any tokenizer: {e2}")
+            raise RuntimeError("Could not load tokenizer for report generation")
 
     # Tier2Dataset expects data_dir to contain preprocessed/ and reports/ directly
     train_dataset = Tier2Dataset(

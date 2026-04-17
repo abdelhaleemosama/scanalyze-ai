@@ -381,12 +381,26 @@ class Tier2Dataset(Dataset):
         
         # Tokenize report
         if self.tokenizer:
-            encoding = self.tokenizer.encode(
-                sample['report_text'],
-                max_length=self.max_report_length,
-            )
-            report_ids = encoding['input_ids']
-            report_mask = encoding['attention_mask']
+            # Support both custom tokenizer and HuggingFace tokenizers
+            if hasattr(self.tokenizer, '__call__'):
+                # HuggingFace tokenizer
+                encoding = self.tokenizer(
+                    sample['report_text'],
+                    max_length=self.max_report_length,
+                    padding='max_length',
+                    truncation=True,
+                    return_tensors='np',
+                )
+                report_ids = encoding['input_ids'].squeeze(0)
+                report_mask = encoding['attention_mask'].squeeze(0)
+            else:
+                # Custom tokenizer with encode method
+                encoding = self.tokenizer.encode(
+                    sample['report_text'],
+                    max_length=self.max_report_length,
+                )
+                report_ids = encoding['input_ids']
+                report_mask = encoding['attention_mask']
         else:
             report_ids = np.zeros(self.max_report_length, dtype=np.int64)
             report_mask = np.zeros(self.max_report_length, dtype=np.int64)
