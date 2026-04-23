@@ -301,7 +301,15 @@ def load_model_for_inference(
         )
     
     # Load model weights
-    feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+    # Use strict=False to handle architecture variations (e.g., LayerNorm position changes)
+    missing_keys, unexpected_keys = feature_extractor.load_state_dict(
+        checkpoint['feature_extractor_state_dict'], strict=False
+    )
+    if missing_keys:
+        logger.warning(f"Missing keys in feature_extractor: {missing_keys}")
+    if unexpected_keys:
+        logger.warning(f"Unexpected keys in feature_extractor: {unexpected_keys}")
+    
     finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
     diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
     
