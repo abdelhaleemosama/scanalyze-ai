@@ -302,13 +302,30 @@ def load_model_for_inference(
     
     # Load model weights
     # Use strict=False to handle architecture variations (e.g., LayerNorm position changes)
-    missing_keys, unexpected_keys = feature_extractor.load_state_dict(
-        checkpoint['feature_extractor_state_dict'], strict=False
-    )
-    if missing_keys:
-        logger.warning(f"Missing keys in feature_extractor: {missing_keys}")
-    if unexpected_keys:
-        logger.warning(f"Unexpected keys in feature_extractor: {unexpected_keys}")
+    try:
+        feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+        logger.info("Loaded feature_extractor with exact match")
+    except RuntimeError as e:
+        logger.warning(f"Exact match failed: {e}")
+        logger.info("Attempting partial load with strict=False...")
+        
+        # Try partial loading
+        missing_keys, unexpected_keys = feature_extractor.load_state_dict(
+            checkpoint['feature_extractor_state_dict'], strict=False
+        )
+        
+        if missing_keys:
+            logger.warning(f"Missing keys in feature_extractor: {missing_keys}")
+        if unexpected_keys:
+            logger.warning(f"Unexpected keys in feature_extractor: {unexpected_keys}")
+        
+        # Check if critical layers are missing
+        critical_missing = [k for k in missing_keys if not any(x in k for x in ['mlp.3', 'mlp.4', 'input_norm'])]
+        if critical_missing:
+            logger.error(f"Critical layers missing: {critical_missing}")
+            raise RuntimeError(f"Failed to load critical layers: {critical_missing}")
+        
+        logger.info("✓ Partial load successful - architecture mismatch handled")
     
     finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
     diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
