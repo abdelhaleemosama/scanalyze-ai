@@ -69,9 +69,15 @@ class GradCAM3D:
     def _register_hooks(self):
         """Register forward and backward hooks on target layers."""
         
-        # Get CNN backbones
-        lung_cnn = self.feature_extractor.lung_cnn
-        mediastinum_cnn = self.feature_extractor.mediastinum_cnn
+        # Get CNN backbones (handle both old and new architecture)
+        if hasattr(self.feature_extractor, 'lung_cnn'):
+            # Old architecture
+            lung_cnn = self.feature_extractor.lung_cnn
+            mediastinum_cnn = self.feature_extractor.mediastinum_cnn
+        else:
+            # New architecture with DualPathCNN
+            lung_cnn = self.feature_extractor.cnn.lung_path
+            mediastinum_cnn = self.feature_extractor.cnn.med_path
         
         # Get target layers
         target_lung = getattr(lung_cnn, self.target_layer_name)
@@ -256,13 +262,14 @@ class GradCAMPlusPlus3D(GradCAM3D):
 
 class HeatmapVisualizer:
     """
-    Utility class for visualizing heat maps overlaid on CT slices.
+    Production-ready heatmap visualizer with threshold filtering.
+    Only shows high-attention regions (no blue noise).
     """
     
-    def __init__(self, colormap: str = 'jet', alpha: float = 0.4):
+    def __init__(self, colormap: str = 'custom', alpha: float = 0.6):
         """
         Args:
-            colormap: Matplotlib colormap for heatmap ('jet', 'hot', 'viridis')
+            colormap: 'custom' (yellow->red) or matplotlib colormap name
             alpha: Transparency of heatmap overlay (0-1)
         """
         self.colormap = colormap
@@ -272,19 +279,21 @@ class HeatmapVisualizer:
         self,
         ct_slice: np.ndarray,
         heatmap_slice: np.ndarray,
-        threshold: float = 0.3
+        threshold: float = 0.5
     ) -> np.ndarray:
         """
-        Overlay heatmap on a single CT slice.
+        Overlay heatmap on a single CT slice (production quality).
+        Only shows regions with attention > threshold.
         
         Args:
             ct_slice: (H, W) CT image slice
             heatmap_slice: (H, W) heatmap values (0-1)
-            threshold: Only show heatmap where value > threshold
+            threshold: Only show heatmap where value > threshold (default 0.5)
         
         Returns:
-            overlay: (H, W, 3) RGB image
+            overlay: (H, W, 3) RGB image with transparent overlay
         """
+        from matplotlib.colors import LinearSegmentedColormap
         import matplotlib.pyplot as plt
         
         # Normalize CT slice to 0-1
@@ -297,21 +306,24 @@ class HeatmapVisualizer:
         # Create RGB from grayscale CT
         ct_rgb = np.stack([ct_normalized] * 3, axis=-1)
         
+        # Create custom colormap (yellow -> orange -> red -> dark red)
+        if self.colormap == 'custom':
+            colors = ['yellow', 'orange', 'red', 'darkred']
+            cmap = LinearSegmentedColormap.from_list('custom', colors, N=100)
+        else:
+            cmap = plt.get_cmap(self.colormap)
+        
         # Apply colormap to heatmap
-        cmap = plt.get_cmap(self.colormap)
-        heatmap_colored = cmap(heatmap_slice)[:, :, :3]
+        heatmap_colored = cmap(heatmap_slice)[:, :, :3]  # RGB only
         
-        # Create mask for significant activations
-        mask = (heatmap_slice > threshold)[:, :, np.newaxis]
+        # Create mask for high-attention regions only
+        mask = heatmap_slice > threshold
         
-        # Blend
-        overlay = np.where(
-            mask,
-            (1 - self.alpha) * ct_rgb + self.alpha * heatmap_colored,
-            ct_rgb
-        )
+        # Blend only where mask is True
+        overlay = ct_rgb.copy()
+        overlay[mask] = (1 - self.alpha) * ct_rgb[mask] + self.alpha * heatmap_colored[mask]
         
-        return (overlay * 255).astype(np.uint8)
+        return overlay
     
     def create_figure(
         self,
