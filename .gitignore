@@ -72,3 +72,7 @@ preprocessed/
 .pytest_cache/
 htmlcov/
 .coverage
+
+ignore/
+
+.kiro/

@@ -3,6 +3,9 @@
 Main entry point for the CT Scan Analysis Pipeline.
 
 Usage:
+    # Anonymization pipeline (report extraction + scan matching)
+    python run.py --mode anonymize --pdf_reports_dir /path/to/reports_pdf --reports_output_dir /path/to/reports_txt --dicom_root_dir /path/to/labeled_scans --anonymized_scans_dir /path/to/output_scans
+
     # Full pipeline (preprocessing + Tier 1 + Tier 2)
     python run.py --mode full --data_dir /path/to/anonymized
 
@@ -57,7 +60,7 @@ def parse_args():
     )
     parser.add_argument(
         "--mode", required=True,
-        choices=["full", "preprocess", "tier1", "tier2", "inference", "evaluate"],
+        choices=["anonymize", "full", "preprocess", "tier1", "tier2", "inference", "evaluate"],
     )
     # Data paths
     parser.add_argument("--data_dir", type=str, help="Raw data root (anonymized/)")
@@ -69,6 +72,12 @@ def parse_args():
     parser.add_argument("--tier1_checkpoint", type=str)
     parser.add_argument("--checkpoint", type=str)
     parser.add_argument("--input", type=str, help="DICOM dir for inference")
+    # Anonymization paths
+    parser.add_argument("--pdf_reports_dir", type=str, help="Directory containing source PDF reports")
+    parser.add_argument("--reports_output_dir", type=str, help="Directory to write extracted report txt files")
+    parser.add_argument("--dicom_root_dir", type=str, help="Directory containing original labeled DICOM folders")
+    parser.add_argument("--anonymized_scans_dir", type=str, help="Directory to write anonymized patient scan folders")
+    parser.add_argument("--cleanup_originals", action="store_true", help="Delete original PDF/DICOM directories after explicit confirmations")
     # Config
     parser.add_argument("--config", type=str)
     parser.add_argument("--platform", type=str, default="local", choices=["local", "kaggle", "aws"])
@@ -567,6 +576,30 @@ def run_inference(args, config, logger):
     return results
 
 
+def run_anonymization(args, logger):
+    from anonymization.organizeScansAndReports import run_pipeline
+
+    required = {
+        "--pdf_reports_dir": args.pdf_reports_dir,
+        "--reports_output_dir": args.reports_output_dir,
+        "--dicom_root_dir": args.dicom_root_dir,
+        "--anonymized_scans_dir": args.anonymized_scans_dir,
+    }
+    missing = [name for name, value in required.items() if not value]
+    if missing:
+        raise ValueError(f"Missing required anonymization args: {', '.join(missing)}")
+
+    logger.info("Running anonymization pipeline ...")
+    run_pipeline(
+        pdf_path=args.pdf_reports_dir,
+        reports_output_path=args.reports_output_dir,
+        dicom_root_dir=args.dicom_root_dir,
+        output_base_dir=args.anonymized_scans_dir,
+        cleanup=args.cleanup_originals,
+    )
+    logger.info("Anonymization pipeline completed.")
+
+
 # ── Full pipeline ──────────────────────────────────────────────────────────────
 
 def run_full_pipeline(args, config, logger):
@@ -620,7 +653,7 @@ def main():
     # Load config — platform-aware
     if args.platform == "kaggle":
         from config import get_tier1_kaggle_config, get_tier2_kaggle_config
-        if args.mode in ["tier1", "full", "preprocess"]:
+        if args.mode in ["anonymize", "tier1", "full", "preprocess"]:
             config = get_tier1_kaggle_config()
         else:
             config = get_tier2_kaggle_config()
@@ -636,12 +669,12 @@ def main():
             logger.info("Using Kaggle config (dual T4, mixed precision, batch_size=8/4)")
     elif args.platform == "aws":
         from config import get_tier1_aws_config, get_tier2_aws_config
-        if args.mode in ["tier1", "full", "preprocess"]:
+        if args.mode in ["anonymize", "tier1", "full", "preprocess"]:
             config = get_tier1_aws_config()
         else:
             config = get_tier2_aws_config()
     else:
-        if args.mode in ["tier1", "full", "preprocess"]:
+        if args.mode in ["anonymize", "tier1", "full", "preprocess"]:
             config = get_tier1_config()
         else:
             config = get_tier2_config()
@@ -657,7 +690,9 @@ def main():
     Path(config.cache_dir).mkdir(parents=True, exist_ok=True)
 
     try:
-        if args.mode == "preprocess":
+        if args.mode == "anonymize":
+            run_anonymization(args, logger)
+        elif args.mode == "preprocess":
             run_preprocessing(args, config, logger)
         elif args.mode == "tier1":
             run_tier1_training(args, config, logger)

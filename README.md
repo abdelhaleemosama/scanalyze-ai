@@ -18,6 +18,7 @@ This codebase implements a **two-tier training pipeline** for CT chest scan anal
 - ✅ Conditioned report generation
 - ✅ Heavy data augmentation for limited data
 - ✅ Single command execution for full pipeline or individual stages
+- ✅ Integrated anonymization pipeline (PDF reports + DICOM scan matching)
 - ✅ Kaggle/AWS compatible
 
 ## Quick Start
@@ -66,6 +67,13 @@ python run.py --mode full \
 
 **Individual Stages:**
 ```bash
+# Anonymization (build patient_<N> scan folders + extracted reports)
+python run.py --mode anonymize \
+    --pdf_reports_dir /path/to/reports_pdf \
+    --reports_output_dir /path/to/reports_txt \
+    --dicom_root_dir /path/to/labeled_scans \
+    --anonymized_scans_dir /path/to/output_scans
+
 # Preprocessing only
 python run.py --mode preprocess --tier1_data /path/to/tier1_data --output_dir /path/to/output
 
@@ -91,6 +99,7 @@ python run.py --mode full --config config/cloud_config.yaml
 
 ```
 AI Training Tier1/
+├── anonymization/          # Report extraction + scan/report anonymization tools
 ├── config/                 # Configuration management
 ├── data/                   # Dataset and data loading
 ├── knowledge_graph/        # Medical knowledge graph integration
