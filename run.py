@@ -157,6 +157,8 @@ def run_preprocessing(args, config, logger):
     from preprocessing import Preprocessor
     from data.report_converter import check_and_convert_reports
     from data.report_nlp_parser import ReportNLPParser
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    from threading import local as thread_local
 
     data_dir = Path(args.data_dir)
     scans_dir = data_dir / "scans"
@@ -188,7 +190,7 @@ def run_preprocessing(args, config, logger):
 
     # Step 3: Preprocess each patient scan + enrich report
     logger.info("Step 3: Preprocessing DICOM scans and enriching reports ...")
-    preprocessor = Preprocessor(
+    preprocessor_kwargs = dict(
         target_spacing=tuple(config.data.target_spacing),
         target_shape=(
             config.data.num_slices,
@@ -199,22 +201,48 @@ def run_preprocessing(args, config, logger):
         extract_radiomics=True,
         report_parser=nlp_parser,
     )
+    preprocessor = Preprocessor(**preprocessor_kwargs)
 
     patient_dirs = sorted([d for d in scans_dir.iterdir() if d.is_dir()])
     if not patient_dirs:
         raise ValueError(f"No patient directories found in {scans_dir}")
 
-    success, failed = 0, 0
+    workers_requested = max(1, int(getattr(args, "num_workers", 1) or 1))
+    is_batch_preprocessing = len(patient_dirs) > 1
+    workers_to_use = workers_requested if is_batch_preprocessing else 1
+    if not is_batch_preprocessing and workers_requested > 1:
+        logger.info(
+            f"Single-case preprocessing detected; forcing workers=1 (requested={workers_requested})"
+        )
+    logger.info(
+        f"Step 3 workers: {workers_to_use} (requested={workers_requested}, batch={is_batch_preprocessing})"
+    )
+
+    case_entries = []
     for patient_dir in patient_dirs:
-        case_id = patient_dir.name  # e.g. "patient_1"
-        npz_out = preprocessed_out / f"{case_id}.npz"
-        report_json_out = reports_out / f"{case_id}.json"
+        case_id = patient_dir.name
+        case_entries.append((
+            case_id,
+            patient_dir,
+            preprocessed_out / f"{case_id}.npz",
+            reports_out / f"{case_id}.json",
+        ))
+
+    thread_state = thread_local()
+
+    def _get_preprocessor() -> Preprocessor:
+        pp = getattr(thread_state, "preprocessor", None)
+        if pp is None:
+            pp = Preprocessor(**preprocessor_kwargs)
+            thread_state.preprocessor = pp
+        return pp
+
+    def _process_case(entry):
+        case_id, patient_dir, npz_out, report_json_out = entry
 
         # Skip if already done
         if npz_out.exists() and report_json_out.exists():
-            logger.info(f"  Skipping {case_id} (already preprocessed)")
-            success += 1
-            continue
+            return case_id, "skipped", None
 
         # Find the corresponding report (already converted to .json in reports_out)
         report_path = report_json_out if report_json_out.exists() else None
@@ -224,8 +252,9 @@ def run_preprocessing(args, config, logger):
             report_path = raw_txt if raw_txt.exists() else None
 
         try:
+            worker_preprocessor = _get_preprocessor() if workers_to_use > 1 else preprocessor
             if report_path is not None:
-                preprocessor.preprocess_and_save_with_report(
+                worker_preprocessor.preprocess_and_save_with_report(
                     dicom_dir=patient_dir,
                     report_path=report_path,
                     output_npz_path=npz_out,
@@ -233,12 +262,40 @@ def run_preprocessing(args, config, logger):
                 )
             else:
                 logger.warning(f"  No report found for {case_id} — preprocessing scan only")
-                preprocessor.preprocess_and_save(patient_dir, npz_out)
-            success += 1
-            logger.info(f"  [{success}/{len(patient_dirs)}] {case_id} done")
-        except Exception as e:
-            failed += 1
-            logger.error(f"  Failed {case_id}: {e}")
+                worker_preprocessor.preprocess_and_save(patient_dir, npz_out)
+            return case_id, "success", None
+        except Exception as exc:
+            return case_id, "failed", str(exc)
+
+    success, failed = 0, 0
+    if workers_to_use == 1:
+        for idx, entry in enumerate(case_entries, start=1):
+            case_id, status, err = _process_case(entry)
+            if status == "skipped":
+                success += 1
+                logger.info(f"  Skipping {case_id} (already preprocessed)")
+            elif status == "success":
+                success += 1
+                logger.info(f"  [{success}/{len(case_entries)}] {case_id} done")
+            else:
+                failed += 1
+                logger.error(f"  Failed {case_id}: {err}")
+    else:
+        with ThreadPoolExecutor(max_workers=workers_to_use) as pool:
+            futures = {pool.submit(_process_case, entry): entry[0] for entry in case_entries}
+            completed = 0
+            for fut in as_completed(futures):
+                completed += 1
+                case_id, status, err = fut.result()
+                if status == "skipped":
+                    success += 1
+                    logger.info(f"  [{completed}/{len(case_entries)}] Skipping {case_id} (already preprocessed)")
+                elif status == "success":
+                    success += 1
+                    logger.info(f"  [{completed}/{len(case_entries)}] {case_id} done")
+                else:
+                    failed += 1
+                    logger.error(f"  Failed {case_id}: {err}")
 
     logger.info(f"Preprocessing complete: {success} success, {failed} failed")
     logger.info(f"Output: {output_dir}")
