@@ -72,6 +72,73 @@ class VolumeProcessor:
             volume = self.resize_volume(volume, self.target_shape)
         
         return volume
+
+    def get_transform_metadata(
+        self,
+        original_shape: Tuple[int, int, int],
+        original_spacing: Tuple[float, float, float],
+        resample: bool = True,
+        resize: bool = True,
+    ) -> dict:
+        """Describe the deterministic resample and center crop/pad transform."""
+        metadata = {
+            "original_shape_dhw": [int(value) for value in original_shape],
+            "original_spacing_input": [float(value) for value in original_spacing],
+            "target_spacing_dhw": [float(value) for value in self.target_spacing],
+            "target_shape_dhw": [int(value) for value in self.target_shape],
+            "resample_enabled": bool(resample),
+            "resize_enabled": bool(resize),
+            "resize_mode": "center_pad_or_crop",
+        }
+
+        spacing_dhw = (
+            (original_spacing[2], original_spacing[1], original_spacing[0])
+            if len(original_spacing) == 3
+            else original_spacing
+        )
+        zoom_factors = [
+            float(source_spacing) / float(target_spacing)
+            for source_spacing, target_spacing in zip(spacing_dhw, self.target_spacing)
+        ]
+        resampled_shape = [
+            int(round(float(size) * float(zoom)))
+            for size, zoom in zip(original_shape, zoom_factors)
+        ]
+        metadata["spacing_dhw_used_for_resample"] = [float(value) for value in spacing_dhw]
+        metadata["resample_zoom_factors_dhw"] = zoom_factors
+        metadata["estimated_resampled_shape_dhw"] = resampled_shape
+
+        crop_or_pad = []
+        working_shape = list(resampled_shape if resample else original_shape)
+        for dim_index, (source_size, target_size) in enumerate(zip(working_shape, self.target_shape)):
+            if source_size > target_size:
+                crop_start = int((source_size - target_size) // 2)
+                crop_end = int(crop_start + target_size)
+                pad_before = 0
+                pad_after = 0
+                output_source_size = int(target_size)
+            else:
+                crop_start = 0
+                crop_end = int(source_size)
+                pad_before = int((target_size - source_size) // 2)
+                pad_after = int(target_size - source_size - pad_before)
+                output_source_size = int(source_size)
+
+            crop_or_pad.append(
+                {
+                    "dim": dim_index,
+                    "source_size": int(source_size),
+                    "target_size": int(target_size),
+                    "crop_start": crop_start,
+                    "crop_end": crop_end,
+                    "pad_before": pad_before,
+                    "pad_after": pad_after,
+                    "output_source_size": output_source_size,
+                }
+            )
+
+        metadata["center_crop_or_pad_dhw"] = crop_or_pad
+        return metadata
     
     def resample_volume(
         self,

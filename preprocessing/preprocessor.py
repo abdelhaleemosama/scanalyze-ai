@@ -100,6 +100,19 @@ class Preprocessor:
         original_spacing = metadata.get('spacing', (1.0, 1.0, 1.0))
         
         logger.debug(f"Loaded volume: shape={original_shape}, spacing={original_spacing}")
+        transform_metadata = None
+        try:
+            transform_metadata = self.volume_processor.get_transform_metadata(
+                original_shape=original_shape,
+                original_spacing=original_spacing,
+                resample=True,
+                resize=True,
+            )
+        except Exception as e:
+            logger.warning(
+                "Failed to build transform metadata; continuing preprocessing without it: %s",
+                e,
+            )
         
         # 2. Extract radiomics on original HU volume before windowing.
         #    Pass spacing so TotalSegmentator and pyradiomics shape features are correct.
@@ -133,14 +146,26 @@ class Preprocessor:
         
         logger.debug(f"Final shape: {lung_window.shape}")
         
-        return {
+        result = {
             'lung_window': lung_window.astype(np.float32),
             'mediastinum_window': mediastinum_window.astype(np.float32),
             'radiomics': radiomics.astype(np.float32),
             'original_shape': np.array(original_shape),
             'original_spacing': np.array(original_spacing),
         }
-    
+        if transform_metadata is not None:
+            try:
+                result['transform_metadata'] = np.array(
+                    json.dumps(transform_metadata).encode('utf-8')
+                )
+            except Exception as e:
+                logger.warning(
+                    "Failed to serialize transform metadata; continuing without it: %s",
+                    e,
+                )
+        
+        return result
+
     def preprocess_and_save(
         self,
         dicom_dir: Union[str, Path],
