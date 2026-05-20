@@ -1,7 +1,7 @@
 """Volume processing utilities (resampling, resizing, etc.)."""
 
 import numpy as np
-from typing import Tuple, Optional, List
+from typing import Any, Dict, Tuple, Optional, List
 import logging
 
 try:
@@ -77,6 +77,7 @@ class VolumeProcessor:
         self,
         original_shape: Tuple[int, int, int],
         original_spacing: Tuple[float, float, float],
+        original_geometry: Optional[Dict[str, Any]] = None,
         resample: bool = True,
         resize: bool = True,
     ) -> dict:
@@ -138,7 +139,87 @@ class VolumeProcessor:
             )
 
         metadata["center_crop_or_pad_dhw"] = crop_or_pad
+        affine = self._build_model_dhw_to_patient_affine(
+            original_geometry=original_geometry or {},
+            zoom_factors=zoom_factors if resample else [1.0, 1.0, 1.0],
+            crop_or_pad=crop_or_pad,
+        )
+        if affine is not None:
+            metadata["model_dhw_to_patient_affine"] = affine.tolist()
+            metadata["preprocessed_dhw_to_patient_affine"] = affine.tolist()
+            metadata["affine_input_order"] = "dhw"
+            if original_geometry and original_geometry.get("frame_of_reference_uid"):
+                metadata["frame_of_reference_uid"] = str(original_geometry["frame_of_reference_uid"])
+            if original_geometry and original_geometry.get("series_instance_uid"):
+                metadata["source_series_instance_uid"] = str(original_geometry["series_instance_uid"])
         return metadata
+
+    def _build_model_dhw_to_patient_affine(
+        self,
+        original_geometry: Dict[str, Any],
+        zoom_factors: List[float],
+        crop_or_pad: List[Dict[str, int]],
+    ) -> Optional[np.ndarray]:
+        """Compose preprocessing index transforms with DICOM patient geometry."""
+        try:
+            image_position = np.asarray(original_geometry["image_position_patient"], dtype=np.float64)
+            image_orientation = np.asarray(original_geometry["image_orientation_patient"], dtype=np.float64)
+            pixel_spacing = original_geometry.get("spacing", original_geometry.get("pixel_spacing"))
+            if pixel_spacing is None or len(pixel_spacing) < 3:
+                return None
+
+            row_direction = image_orientation[:3]
+            column_direction = image_orientation[3:6]
+            row_spacing = float(pixel_spacing[0])
+            column_spacing = float(pixel_spacing[1])
+            slice_vector = self._slice_step_vector(
+                original_geometry=original_geometry,
+                row_direction=row_direction,
+                column_direction=column_direction,
+                fallback_slice_spacing=float(pixel_spacing[2]),
+            )
+
+            patient_vectors = [
+                slice_vector,
+                column_direction * row_spacing,
+                row_direction * column_spacing,
+            ]
+
+            affine = np.eye(4, dtype=np.float64)
+            translation = image_position.astype(np.float64)
+            for dim_index, transform in enumerate(crop_or_pad):
+                zoom = float(zoom_factors[dim_index]) if dim_index < len(zoom_factors) else 1.0
+                if abs(zoom) <= 1e-8:
+                    return None
+                offset = (float(transform["crop_start"]) - float(transform["pad_before"])) / zoom
+                affine[:3, dim_index] = patient_vectors[dim_index] / zoom
+                translation = translation + patient_vectors[dim_index] * offset
+
+            affine[:3, 3] = translation
+            return affine
+        except Exception:
+            return None
+
+    def _slice_step_vector(
+        self,
+        original_geometry: Dict[str, Any],
+        row_direction: np.ndarray,
+        column_direction: np.ndarray,
+        fallback_slice_spacing: float,
+    ) -> np.ndarray:
+        positions = original_geometry.get("slice_positions_patient") or []
+        if len(positions) >= 2:
+            first = np.asarray(positions[0], dtype=np.float64)
+            second = np.asarray(positions[1], dtype=np.float64)
+            delta = second - first
+            if float(np.linalg.norm(delta)) > 1e-8:
+                return delta
+
+        normal = np.cross(row_direction, column_direction)
+        normal_norm = float(np.linalg.norm(normal))
+        if normal_norm <= 1e-8:
+            return np.asarray([0.0, 0.0, float(fallback_slice_spacing)], dtype=np.float64)
+        return normal / normal_norm * float(fallback_slice_spacing)
     
     def resample_volume(
         self,

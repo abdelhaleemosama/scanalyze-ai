@@ -273,6 +273,23 @@ class DicomLoader:
             "modality": str(getattr(first_slice, "Modality", "CT")),
             "series_id": selected_id,
         }
+        if hasattr(first_slice, "ImagePositionPatient"):
+            metadata["image_position_patient"] = [
+                float(value) for value in first_slice.ImagePositionPatient[:3]
+            ]
+            metadata["slice_positions_patient"] = [
+                [float(value) for value in item.ImagePositionPatient[:3]]
+                for item in slices
+                if hasattr(item, "ImagePositionPatient")
+            ]
+        if hasattr(first_slice, "ImageOrientationPatient"):
+            metadata["image_orientation_patient"] = [
+                float(value) for value in first_slice.ImageOrientationPatient[:6]
+            ]
+        if hasattr(first_slice, "FrameOfReferenceUID"):
+            metadata["frame_of_reference_uid"] = str(first_slice.FrameOfReferenceUID)
+        if hasattr(first_slice, "SeriesInstanceUID"):
+            metadata["series_instance_uid"] = str(first_slice.SeriesInstanceUID)
 
         logger.debug(f"Loaded volume shape: {volume.shape}, spacing: {metadata['spacing']}")
         return volume, metadata

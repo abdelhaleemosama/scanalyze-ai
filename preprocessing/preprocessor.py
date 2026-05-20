@@ -105,6 +105,7 @@ class Preprocessor:
             transform_metadata = self.volume_processor.get_transform_metadata(
                 original_shape=original_shape,
                 original_spacing=original_spacing,
+                original_geometry=metadata,
                 resample=True,
                 resize=True,
             )
