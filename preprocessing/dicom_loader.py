@@ -19,6 +19,12 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+try:
+    from .series_utils import discover_candidate_series, load_valid_series as load_patient_valid_series
+except Exception:
+    discover_candidate_series = None
+    load_patient_valid_series = None
+
 
 def _series_priority(num_slices: int, image_type: List[str]) -> Tuple[int, int]:
     """
@@ -67,6 +73,22 @@ class DicomLoader:
             return self._list_series_sitk(dicom_dir)
         else:
             return self._list_series_pydicom(dicom_dir)
+
+    def load_valid_series(
+        self,
+        dicom_dir: Union[str, Path],
+        max_series_count: int = 4,
+    ) -> List[Dict]:
+        """Load accepted patient-level CT series with fallback to best available."""
+        dicom_dir = Path(dicom_dir)
+        if load_patient_valid_series is None:
+            volume, metadata = self.load_series(dicom_dir)
+            metadata.setdefault("fallback_used", True)
+            metadata.setdefault("selection_warnings", []).append(
+                "series_utils unavailable; used legacy best-series loader"
+            )
+            return [{"volume": volume, "metadata": metadata}]
+        return load_patient_valid_series(dicom_dir, max_series_count=max_series_count)
 
     def load_series(self, dicom_dir: Union[str, Path]) -> Tuple[np.ndarray, dict]:
         """
@@ -160,14 +182,27 @@ class DicomLoader:
     # ── pydicom backend ────────────────────────────────────────────────────────
 
     def _list_series_pydicom(self, dicom_dir: Path) -> List[Dict]:
-        dcm_files = list(dicom_dir.glob("*.dcm"))
+        if discover_candidate_series is not None:
+            return [
+                {
+                    "series_id": candidate.get("series_instance_uid") or candidate["series_key"],
+                    "series_key": candidate["series_key"],
+                    "filename_series_number": candidate.get("filename_series_number"),
+                    "num_slices": candidate["slice_count"],
+                    "description": str(candidate.get("series_description", "")).strip(),
+                    "image_type": candidate.get("image_type", []),
+                }
+                for candidate in discover_candidate_series(dicom_dir)
+            ]
+
+        dcm_files = list(dicom_dir.rglob("*.dcm"))
         if not dcm_files:
-            dcm_files = [f for f in dicom_dir.iterdir() if f.is_file()]
+            dcm_files = [f for f in dicom_dir.rglob("*") if f.is_file()]
 
         series_map: Dict[str, List] = {}
         for f in dcm_files:
             try:
-                ds = pydicom.dcmread(str(f), stop_before_pixels=True)
+                ds = pydicom.dcmread(str(f), stop_before_pixels=True, force=True)
                 sid = str(getattr(ds, "SeriesInstanceUID", "unknown"))
                 series_map.setdefault(sid, []).append(ds)
             except Exception:
@@ -186,9 +221,9 @@ class DicomLoader:
         return result
 
     def _load_pydicom(self, dicom_dir: Path) -> Tuple[np.ndarray, dict]:
-        dcm_files = list(dicom_dir.glob("*.dcm"))
+        dcm_files = list(dicom_dir.rglob("*.dcm"))
         if not dcm_files:
-            dcm_files = [f for f in dicom_dir.iterdir() if f.is_file()]
+            dcm_files = [f for f in dicom_dir.rglob("*") if f.is_file()]
 
         if not dcm_files:
             raise ValueError(f"No DICOM files found in {dicom_dir}")

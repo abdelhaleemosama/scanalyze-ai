@@ -20,6 +20,59 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+DEFAULT_MAX_SERIES_COUNT = 4
+
+
+def _squeeze_optional_channel(volume: np.ndarray) -> np.ndarray:
+    if volume.ndim == 4 and volume.shape[0] == 1:
+        return volume[0]
+    if volume.ndim == 5 and volume.shape[1] == 1:
+        return volume[:, 0]
+    return volume
+
+
+def _load_patient_series_arrays(data, max_series_count: int = DEFAULT_MAX_SERIES_COUNT):
+    max_series_count = max(1, int(max_series_count))
+    if 'lung_window_series' in data and 'mediastinum_window_series' in data and 'radiomics_series' in data:
+        lung = _squeeze_optional_channel(data['lung_window_series'].astype(np.float32))
+        mediastinum = _squeeze_optional_channel(data['mediastinum_window_series'].astype(np.float32))
+        radiomics = data['radiomics_series'].astype(np.float32)
+        mask = data['series_mask'].astype(np.float32) if 'series_mask' in data else np.ones(lung.shape[0], dtype=np.float32)
+    else:
+        lung = _squeeze_optional_channel(data['lung_window'].astype(np.float32))[None, ...]
+        mediastinum = _squeeze_optional_channel(data['mediastinum_window'].astype(np.float32))[None, ...]
+        legacy_radiomics = data['radiomics'].astype(np.float32)
+        radiomics = legacy_radiomics.reshape(-1) if legacy_radiomics.ndim > 1 else legacy_radiomics
+        radiomics = radiomics[None, ...]
+        mask = np.ones((1,), dtype=np.float32)
+
+    if lung.ndim != 4 or mediastinum.ndim != 4:
+        raise ValueError(f"Expected series window arrays with shape [S,D,H,W], got {lung.shape} and {mediastinum.shape}")
+    if radiomics.ndim != 2:
+        raise ValueError(f"Expected radiomics array with shape [S,F], got {radiomics.shape}")
+
+    lung_out = np.zeros((max_series_count, *lung.shape[-3:]), dtype=np.float32)
+    mediastinum_out = np.zeros_like(lung_out)
+    radiomics_out = np.zeros((max_series_count, radiomics.shape[-1]), dtype=np.float32)
+    mask_out = np.zeros((max_series_count,), dtype=np.float32)
+    count = min(max_series_count, lung.shape[0])
+    lung_out[:count] = lung[:count]
+    mediastinum_out[:count] = mediastinum[:count]
+    radiomics_out[:count] = radiomics[:count]
+    mask_out[:count] = mask[:count]
+    return lung_out, mediastinum_out, radiomics_out, mask_out
+
+
+def _apply_series_transform(transform, lung_series, mediastinum_series, series_mask):
+    if transform is None:
+        return lung_series, mediastinum_series
+    lung_aug = lung_series.copy()
+    mediastinum_aug = mediastinum_series.copy()
+    for index in range(int(series_mask.sum())):
+        lung_aug[index], mediastinum_aug[index] = transform(lung_aug[index], mediastinum_aug[index])
+    return lung_aug, mediastinum_aug
+
+
 class Tier1Dataset(Dataset):
     """
     Dataset for Tier 1 training (diagnosis-only labels).
@@ -49,6 +102,7 @@ class Tier1Dataset(Dataset):
         split_ratio: Tuple[float, float, float] = (0.7, 0.15, 0.15),
         seed: int = 42,
         reports_dir: Optional[str] = None,
+        max_series_count: int = DEFAULT_MAX_SERIES_COUNT,
     ):
         """
         Initialize Tier 1 dataset.
@@ -71,6 +125,7 @@ class Tier1Dataset(Dataset):
         self.transform = transform
         self.registry = registry
         self.reports_dir = Path(reports_dir) if reports_dir else None
+        self.max_series_count = max_series_count
         
         # Build soft label generator: use provided, or create from registry, or legacy
         if soft_label_generator is not None:
@@ -185,15 +240,20 @@ class Tier1Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        # Load preprocessed data
+        # Load patient-level preprocessed data. Legacy NPZs are promoted to
+        # a one-series patient bundle for batching compatibility.
         data = np.load(sample['path'])
-        lung_window = data['lung_window'].astype(np.float32)
-        mediastinum_window = data['mediastinum_window'].astype(np.float32)
-        radiomics = data['radiomics'].astype(np.float32)
-        
-        # Apply augmentation
-        if self.transform:
-            lung_window, mediastinum_window = self.transform(lung_window, mediastinum_window)
+        lung_window, mediastinum_window, radiomics, series_mask = _load_patient_series_arrays(
+            data,
+            max_series_count=self.max_series_count,
+        )
+
+        lung_window, mediastinum_window = _apply_series_transform(
+            self.transform,
+            lung_window,
+            mediastinum_window,
+            series_mask,
+        )
         
         # Generate soft labels from knowledge graph
         finding_labels, finding_weights = self.soft_label_gen.generate_soft_labels(
@@ -207,9 +267,10 @@ class Tier1Dataset(Dataset):
             diagnosis_label = get_diagnosis_index(sample['diagnosis'])
         
         return {
-            'lung_window': torch.from_numpy(lung_window).unsqueeze(0),  # (1, D, H, W)
-            'mediastinum_window': torch.from_numpy(mediastinum_window).unsqueeze(0),
-            'radiomics': torch.from_numpy(radiomics),
+            'lung_window': torch.from_numpy(lung_window),  # (S, D, H, W)
+            'mediastinum_window': torch.from_numpy(mediastinum_window),
+            'radiomics': torch.from_numpy(radiomics),  # (S, R)
+            'series_mask': torch.from_numpy(series_mask),
             'finding_labels': torch.from_numpy(finding_labels),
             'finding_weights': torch.from_numpy(finding_weights),
             'diagnosis_label': torch.tensor(diagnosis_label, dtype=torch.long),
@@ -255,6 +316,7 @@ class Tier2Dataset(Dataset):
         registry: Optional['DataRegistry'] = None,
         split_ratio: Tuple[float, float, float] = (0.7, 0.15, 0.15),
         seed: int = 42,
+        max_series_count: int = DEFAULT_MAX_SERIES_COUNT,
     ):
         """
         Initialize Tier 2 dataset.
@@ -275,7 +337,8 @@ class Tier2Dataset(Dataset):
         self.tokenizer = tokenizer
         self.max_report_length = max_report_length
         self.registry = registry
-        
+        self.max_series_count = max_series_count
+
         self.preprocessed_dir = self.data_dir / "preprocessed"
         self.reports_dir = self.data_dir / "reports"
         
@@ -359,15 +422,20 @@ class Tier2Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        # Load preprocessed data
+        # Load patient-level preprocessed data. Legacy NPZs are promoted to
+        # a one-series patient bundle for batching compatibility.
         data = np.load(sample['npz_path'])
-        lung_window = data['lung_window'].astype(np.float32)
-        mediastinum_window = data['mediastinum_window'].astype(np.float32)
-        radiomics = data['radiomics'].astype(np.float32)
-        
-        # Apply augmentation
-        if self.transform:
-            lung_window, mediastinum_window = self.transform(lung_window, mediastinum_window)
+        lung_window, mediastinum_window, radiomics, series_mask = _load_patient_series_arrays(
+            data,
+            max_series_count=self.max_series_count,
+        )
+
+        lung_window, mediastinum_window = _apply_series_transform(
+            self.transform,
+            lung_window,
+            mediastinum_window,
+            series_mask,
+        )
         
         # Extract hard labels from findings
         finding_labels = self.hard_label_extractor.extract_labels(sample['findings'])
@@ -406,9 +474,10 @@ class Tier2Dataset(Dataset):
             report_mask = np.zeros(self.max_report_length, dtype=np.int64)
         
         return {
-            'lung_window': torch.from_numpy(lung_window).unsqueeze(0),
-            'mediastinum_window': torch.from_numpy(mediastinum_window).unsqueeze(0),
+            'lung_window': torch.from_numpy(lung_window),
+            'mediastinum_window': torch.from_numpy(mediastinum_window),
             'radiomics': torch.from_numpy(radiomics),
+            'series_mask': torch.from_numpy(series_mask),
             'finding_labels': torch.from_numpy(finding_labels),
             'finding_weights': torch.from_numpy(finding_weights),
             'diagnosis_label': torch.tensor(diagnosis_label, dtype=torch.long),
@@ -497,7 +566,11 @@ def create_data_loaders(
     if tier == 1:
         data_dir = config.tier1_data_dir
         DatasetClass = Tier1Dataset
-        extra_kwargs = {'soft_label_generator': soft_label_generator, 'registry': registry}
+        extra_kwargs = {
+            'soft_label_generator': soft_label_generator,
+            'registry': registry,
+            'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
+        }
         batch_size = config.tier1.batch_size
     else:
         data_dir = config.tier2_data_dir
@@ -506,6 +579,7 @@ def create_data_loaders(
             'tokenizer': tokenizer,
             'max_report_length': config.model.max_report_length,
             'registry': registry,
+            'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
         }
         batch_size = config.tier2.batch_size
     

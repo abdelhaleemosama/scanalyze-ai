@@ -26,7 +26,10 @@ class DataConfig:
     
     # Radiomics
     radiomics_features_dim: int = 1500
-    
+
+    # Patient-level multi-series input
+    max_series_count: int = 4
+
     # Labels — Set dynamically from DataRegistry at runtime.
     # None means "will be populated from data + KG discovery".
     # Explicit int values can be provided to override (e.g. from YAML config).

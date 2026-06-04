@@ -84,6 +84,7 @@ class Predictor:
         lung_window: torch.Tensor,
         mediastinum_window: torch.Tensor,
         radiomics: torch.Tensor,
+        series_mask: Optional[torch.Tensor] = None,
         generate_report: bool = True,
         num_beams: int = 5,
         max_report_length: int = 512,
@@ -94,7 +95,8 @@ class Predictor:
         Args:
             lung_window: Lung window CT volume (B, 1, D, H, W)
             mediastinum_window: Mediastinum window CT volume (B, 1, D, H, W)
-            radiomics: Radiomics features (B, F)
+            radiomics: Radiomics features (B, F) or (B, S, F)
+            series_mask: Optional valid-series mask (B, S)
             generate_report: Whether to generate report
             num_beams: Beam size for report generation
             max_report_length: Maximum report length
@@ -106,9 +108,16 @@ class Predictor:
         lung_window = lung_window.to(self.device)
         mediastinum_window = mediastinum_window.to(self.device)
         radiomics = radiomics.to(self.device)
-        
+        if series_mask is not None:
+            series_mask = series_mask.to(self.device)
+
         # Feature extraction
-        features = self.feature_extractor(lung_window, mediastinum_window, radiomics)
+        features = self.feature_extractor(
+            lung_window,
+            mediastinum_window,
+            radiomics,
+            series_mask,
+        )
         
         # Finding classification
         finding_logits = self.finding_classifier(features)
@@ -131,6 +140,10 @@ class Predictor:
             'diagnosis_idx': diagnosis_idx.cpu().numpy(),
             'features': features.cpu().numpy(),
         }
+        if getattr(self.feature_extractor, 'last_series_attention', None) is not None:
+            results['series_attention_weights'] = (
+                self.feature_extractor.last_series_attention.cpu().numpy()
+            )
         
         # Add human-readable labels
         results['predicted_findings'] = self._decode_findings(finding_preds[0].cpu().numpy())
@@ -187,14 +200,22 @@ class Predictor:
             raise ValueError(f"Failed to preprocess: {dicom_dir}")
         
         # Convert to tensors and add batch dimension
-        lung_window = torch.tensor(preprocessed['lung_window']).float().unsqueeze(0).unsqueeze(0)
-        mediastinum_window = torch.tensor(preprocessed['mediastinum_window']).float().unsqueeze(0).unsqueeze(0)
-        radiomics = torch.tensor(preprocessed['radiomics']).float().unsqueeze(0)
-        
+        if 'lung_window_series' in preprocessed and getattr(self.feature_extractor, 'enable_multiseries', True):
+            lung_window = torch.tensor(preprocessed['lung_window_series']).float().unsqueeze(0)
+            mediastinum_window = torch.tensor(preprocessed['mediastinum_window_series']).float().unsqueeze(0)
+            radiomics = torch.tensor(preprocessed['radiomics_series']).float().unsqueeze(0)
+            series_mask = torch.tensor(preprocessed['series_mask']).float().unsqueeze(0)
+        else:
+            lung_window = torch.tensor(preprocessed['lung_window']).float().unsqueeze(0).unsqueeze(0)
+            mediastinum_window = torch.tensor(preprocessed['mediastinum_window']).float().unsqueeze(0).unsqueeze(0)
+            radiomics = torch.tensor(preprocessed['radiomics']).float().unsqueeze(0)
+            series_mask = None
+
         return self.predict(
             lung_window,
             mediastinum_window,
             radiomics,
+            series_mask=series_mask,
             generate_report=generate_report,
         )
     
@@ -271,7 +292,12 @@ def load_model_for_inference(
         fused_dim=config.model.fused_feature_dim,
         dropout=0.0,  # No dropout for inference
     )
-    
+    feature_state = checkpoint.get('feature_extractor_state_dict', {})
+    checkpoint_has_multiseries = (
+        checkpoint.get('model_input_mode') == 'multi_series'
+        or any(key.startswith('series_attention') for key in feature_state.keys())
+    )
+
     finding_classifier = FindingClassifier(
         input_dim=config.model.fused_feature_dim,
         hidden_dims=config.model.finding_hidden_dims,
@@ -320,13 +346,19 @@ def load_model_for_inference(
             logger.warning(f"Unexpected keys in feature_extractor: {unexpected_keys}")
         
         # Check if critical layers are missing
-        critical_missing = [k for k in missing_keys if not any(x in k for x in ['mlp.3', 'mlp.4', 'input_norm'])]
+        critical_missing = [k for k in missing_keys if not any(x in k for x in ['mlp.3', 'mlp.4', 'input_norm', 'series_attention'])]
         if critical_missing:
             logger.error(f"Critical layers missing: {critical_missing}")
             raise RuntimeError(f"Failed to load critical layers: {critical_missing}")
         
         logger.info("✓ Partial load successful - architecture mismatch handled")
-    
+
+    feature_extractor.enable_multiseries = bool(checkpoint_has_multiseries)
+    if not feature_extractor.enable_multiseries:
+        logger.warning(
+            "Checkpoint has no multi-series attention weights; inference will use legacy first-series features"
+        )
+
     finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
     diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
     
@@ -345,6 +377,8 @@ def load_model_for_inference(
         ),
         radiomics_dim=config.data.radiomics_features_dim,
         extract_radiomics=True,
+        multi_series=True,
+        max_series_count=int(getattr(config.data, 'max_series_count', checkpoint.get('max_series_count', 4))),
     )
     
     # Load tokenizer - prefer saved tokenizer info from checkpoint

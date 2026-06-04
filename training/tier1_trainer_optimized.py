@@ -158,6 +158,7 @@ class OptimizedTier1Trainer(OptimizedTrainer):
             batch['lung_window'],
             batch['mediastinum_window'],
             batch['radiomics'],
+            batch.get('series_mask'),
         )
         
         finding_logits = self.finding_classifier(features)
@@ -196,6 +197,7 @@ class OptimizedTier1Trainer(OptimizedTrainer):
             batch['lung_window'],
             batch['mediastinum_window'],
             batch['radiomics'],
+            batch.get('series_mask'),
         )
         
         finding_logits = self.finding_classifier(features)
@@ -454,6 +456,8 @@ class OptimizedTier1Trainer(OptimizedTrainer):
             'optimizer_state_dict': self.optimizer.state_dict(),
             'best_val_loss': self.best_val_loss,
             'history': self.history,
+            'model_input_mode': 'multi_series',
+            'max_series_count': int(getattr(getattr(self.config, 'data', None), 'max_series_count', 4)),
             'config': self.config.to_dict() if hasattr(self.config, 'to_dict') else {},
             # RNG states
             'rng_state': {

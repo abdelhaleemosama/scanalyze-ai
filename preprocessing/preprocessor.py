@@ -37,6 +37,8 @@ class Preprocessor:
         extract_radiomics: bool = True,
         dicom_backend: str = "auto",
         report_parser=None,  # Optional[ReportNLPParser]
+        multi_series: bool = True,
+        max_series_count: int = 4,
     ):
         """
         Initialize the preprocessor.
@@ -54,7 +56,9 @@ class Preprocessor:
         self.radiomics_dim = radiomics_dim
         self.extract_radiomics = extract_radiomics
         self.report_parser = report_parser
-        
+        self.multi_series = multi_series
+        self.max_series_count = max(1, int(max_series_count))
+
         self.dicom_loader = DicomLoader(backend=dicom_backend)
         self.volume_processor = VolumeProcessor(
             target_spacing=target_spacing,
@@ -70,36 +74,17 @@ class Preprocessor:
         
         logger.info(
             f"Preprocessor initialized: shape={target_shape}, "
-            f"spacing={target_spacing}, radiomics={extract_radiomics}"
+            f"spacing={target_spacing}, radiomics={extract_radiomics}, "
+            f"multi_series={multi_series}, max_series_count={self.max_series_count}"
         )
-    
-    def preprocess(
-        self,
-        dicom_dir: Union[str, Path],
-    ) -> Dict[str, np.ndarray]:
-        """
-        Preprocess a single case.
-        
-        Args:
-            dicom_dir: Path to directory containing DICOM files
-            
-        Returns:
-            Dictionary with preprocessed data:
-            - 'lung_window': Lung-windowed volume
-            - 'mediastinum_window': Mediastinum-windowed volume
-            - 'radiomics': Radiomics feature vector
-            - 'original_shape': Original volume shape
-            - 'original_spacing': Original voxel spacing
-        """
-        dicom_dir = Path(dicom_dir)
-        logger.info(f"Preprocessing: {dicom_dir}")
-        
-        # 1. Load DICOM
-        volume_hu, metadata = self.dicom_loader.load_series(dicom_dir)
+
+    def _json_bytes(self, value) -> np.ndarray:
+        return np.array(json.dumps(value, default=str).encode('utf-8'))
+
+    def _preprocess_volume(self, volume_hu: np.ndarray, metadata: Dict) -> Dict[str, np.ndarray]:
         original_shape = volume_hu.shape
         original_spacing = metadata.get('spacing', (1.0, 1.0, 1.0))
-        
-        logger.debug(f"Loaded volume: shape={original_shape}, spacing={original_spacing}")
+
         transform_metadata = None
         try:
             transform_metadata = self.volume_processor.get_transform_metadata(
@@ -114,16 +99,11 @@ class Preprocessor:
                 "Failed to build transform metadata; continuing preprocessing without it: %s",
                 e,
             )
-        
-        # 2. Extract radiomics on original HU volume before windowing.
-        #    Pass spacing so TotalSegmentator and pyradiomics shape features are correct.
-        #    Level 1: TotalSegmentator per-organ masks + pyradiomics
-        #    Level 2: HU-threshold masks + pyradiomics
-        #    Level 3: pure numpy/scipy fallback
+
         if self.extract_radiomics and self.radiomics_extractor:
             radiomics = self.radiomics_extractor.extract(
                 volume_hu,
-                mask=None,          # Level 1 generates its own masks via TotalSegmentator
+                mask=None,
                 spacing=tuple(original_spacing),
             )
             if len(radiomics) < self.radiomics_dim:
@@ -132,21 +112,17 @@ class Preprocessor:
                 radiomics = radiomics[:self.radiomics_dim]
         else:
             radiomics = np.zeros(self.radiomics_dim, dtype=np.float32)
-        
-        # 3. Apply windowing
+
         lung_window = apply_lung_window(volume_hu)
         mediastinum_window = apply_mediastinum_window(volume_hu)
-        
-        # 4. Resample and resize
+
         lung_window = self.volume_processor.process(
             lung_window, original_spacing, resample=True, resize=True
         )
         mediastinum_window = self.volume_processor.process(
             mediastinum_window, original_spacing, resample=True, resize=True
         )
-        
-        logger.debug(f"Final shape: {lung_window.shape}")
-        
+
         result = {
             'lung_window': lung_window.astype(np.float32),
             'mediastinum_window': mediastinum_window.astype(np.float32),
@@ -164,7 +140,91 @@ class Preprocessor:
                     "Failed to serialize transform metadata; continuing without it: %s",
                     e,
                 )
-        
+        return result
+
+    def preprocess(
+        self,
+        dicom_dir: Union[str, Path],
+    ) -> Dict[str, np.ndarray]:
+        """
+        Preprocess a single patient scan directory.
+
+        Legacy keys are preserved. New multi-series keys are fixed-size arrays:
+        lung_window_series, mediastinum_window_series, radiomics_series,
+        and series_mask.
+        """
+        dicom_dir = Path(dicom_dir)
+        logger.info(f"Preprocessing: {dicom_dir}")
+
+        loaded_series = []
+        patient_warnings = []
+        if self.multi_series and hasattr(self.dicom_loader, "load_valid_series"):
+            try:
+                loaded_series = self.dicom_loader.load_valid_series(
+                    dicom_dir,
+                    max_series_count=self.max_series_count,
+                )
+            except Exception as e:
+                patient_warnings.append(
+                    f"Multi-series loading failed; trying legacy best-series fallback: {e}"
+                )
+
+        if not loaded_series:
+            volume_hu, metadata = self.dicom_loader.load_series(dicom_dir)
+            metadata = dict(metadata)
+            metadata.setdefault("fallback_used", True)
+            metadata.setdefault("selection_warnings", []).extend(patient_warnings)
+            loaded_series = [{"volume": volume_hu, "metadata": metadata}]
+
+        series_data = []
+        series_metadata = []
+        for item in loaded_series[:self.max_series_count]:
+            metadata = dict(item.get("metadata", {}))
+            try:
+                processed = self._preprocess_volume(item["volume"], metadata)
+                series_data.append(processed)
+                series_metadata.append(metadata)
+            except Exception as e:
+                patient_warnings.append(
+                    f"Failed to preprocess series {metadata.get('series_id', '<unknown>')}: {e}"
+                )
+
+        if not series_data:
+            raise ValueError(
+                f"No series could be preprocessed for {dicom_dir}; warnings={patient_warnings}"
+            )
+
+        result = dict(series_data[0])
+
+        lung_series = np.zeros((self.max_series_count, *self.target_shape), dtype=np.float32)
+        mediastinum_series = np.zeros_like(lung_series)
+        radiomics_series = np.zeros((self.max_series_count, self.radiomics_dim), dtype=np.float32)
+        series_mask = np.zeros((self.max_series_count,), dtype=np.float32)
+
+        for index, processed in enumerate(series_data[:self.max_series_count]):
+            lung_series[index] = processed['lung_window'].astype(np.float32)
+            mediastinum_series[index] = processed['mediastinum_window'].astype(np.float32)
+            radiomics_series[index] = processed['radiomics'].astype(np.float32)
+            series_mask[index] = 1.0
+
+        result['lung_window_series'] = lung_series
+        result['mediastinum_window_series'] = mediastinum_series
+        result['radiomics_series'] = radiomics_series
+        result['series_mask'] = series_mask
+        result['series_metadata'] = self._json_bytes(series_metadata)
+        result['patient_metadata'] = self._json_bytes({
+            "input_mode": "multi_series_patient",
+            "max_series_count": self.max_series_count,
+            "series_count": int(series_mask.sum()),
+            "fallback_used": any(bool(m.get("fallback_used")) for m in series_metadata),
+            "warnings": patient_warnings,
+        })
+
+        logger.debug(
+            "Final shape: legacy=%s, series=%s",
+            result['lung_window'].shape,
+            result['lung_window_series'].shape,
+        )
         return result
 
     def preprocess_and_save(

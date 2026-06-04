@@ -430,53 +430,97 @@ class FeatureExtractor(nn.Module):
         )
         
         self.output_dim = fused_dim
-        
+        self.enable_multiseries = True
+        attention_hidden_dim = max(64, fused_dim // 2)
+        self.series_attention = nn.Sequential(
+            nn.Linear(fused_dim, attention_hidden_dim),
+            nn.Tanh(),
+            nn.Linear(attention_hidden_dim, 1),
+        )
+        self.last_series_attention = None
+
         logger.info(f"FeatureExtractor: fused_dim={fused_dim}")
-    
-    def forward(
+
+    def _forward_single_series(
         self,
         lung_window: torch.Tensor,
         mediastinum_window: torch.Tensor,
         radiomics: torch.Tensor,
     ) -> torch.Tensor:
-        """
-        Forward pass.
-        
-        Args:
-            lung_window: (B, 1, D, H, W) or (B, D, H, W)
-            mediastinum_window: (B, 1, D, H, W) or (B, D, H, W)
-            radiomics: (B, radiomics_dim)
-            
-        Returns:
-            Fused features (B, fused_dim)
-        """
-        # CNN features
+        """Extract fused features for one CT series per sample."""
         cnn_features = self.cnn(lung_window, mediastinum_window)
-        
-        # Check CNN features
+
         if torch.isnan(cnn_features).any() or torch.isinf(cnn_features).any():
             logger.error(f"Invalid CNN features! NaN: {torch.isnan(cnn_features).any()}, Inf: {torch.isinf(cnn_features).any()}")
             cnn_features = torch.nan_to_num(cnn_features, nan=0.0, posinf=1e6, neginf=-1e6)
-        
-        # Radiomics features
+
         radiomics_features = self.radiomics_mlp(radiomics)
-        
-        # Check radiomics features
+
         if torch.isnan(radiomics_features).any() or torch.isinf(radiomics_features).any():
             logger.error(f"Invalid radiomics features! NaN: {torch.isnan(radiomics_features).any()}, Inf: {torch.isinf(radiomics_features).any()}")
             radiomics_features = torch.nan_to_num(radiomics_features, nan=0.0, posinf=1e6, neginf=-1e6)
-        
-        # Late fusion
+
         combined = torch.cat([cnn_features, radiomics_features], dim=1)
         fused = self.fusion(combined)
-        
-        # Check fused features
+
         if torch.isnan(fused).any() or torch.isinf(fused).any():
             logger.error(f"Invalid fused features! NaN: {torch.isnan(fused).any()}, Inf: {torch.isinf(fused).any()}")
             fused = torch.nan_to_num(fused, nan=0.0, posinf=1e6, neginf=-1e6)
-        
+
         return fused
-    
+
+    def forward(
+        self,
+        lung_window: torch.Tensor,
+        mediastinum_window: torch.Tensor,
+        radiomics: torch.Tensor,
+        series_mask: Optional[torch.Tensor] = None,
+    ) -> torch.Tensor:
+        """
+        Supports legacy single-series tensors and patient-level multi-series tensors.
+        """
+        self.last_series_attention = None
+
+        if radiomics.dim() == 3:
+            if not self.enable_multiseries:
+                return self._forward_single_series(
+                    lung_window[:, 0].unsqueeze(1),
+                    mediastinum_window[:, 0].unsqueeze(1),
+                    radiomics[:, 0],
+                )
+
+            batch_size, series_count = radiomics.shape[:2]
+            if lung_window.dim() == 6:
+                flat_lung = lung_window.reshape(batch_size * series_count, *lung_window.shape[2:])
+                flat_mediastinum = mediastinum_window.reshape(batch_size * series_count, *mediastinum_window.shape[2:])
+            else:
+                flat_lung = lung_window.reshape(batch_size * series_count, *lung_window.shape[2:]).unsqueeze(1)
+                flat_mediastinum = mediastinum_window.reshape(batch_size * series_count, *mediastinum_window.shape[2:]).unsqueeze(1)
+            flat_radiomics = radiomics.reshape(batch_size * series_count, radiomics.shape[-1])
+
+            series_features = self._forward_single_series(
+                flat_lung,
+                flat_mediastinum,
+                flat_radiomics,
+            ).reshape(batch_size, series_count, -1)
+
+            scores = self.series_attention(series_features).squeeze(-1)
+            valid_mask = (
+                series_mask.to(scores.device).bool()
+                if series_mask is not None
+                else torch.ones_like(scores, dtype=torch.bool)
+            )
+            empty_rows = ~valid_mask.any(dim=1)
+            if empty_rows.any():
+                valid_mask[empty_rows, 0] = True
+
+            scores = scores.masked_fill(~valid_mask, -1e9)
+            weights = torch.softmax(scores, dim=1)
+            self.last_series_attention = weights.detach()
+            return torch.sum(series_features * weights.unsqueeze(-1), dim=1)
+
+        return self._forward_single_series(lung_window, mediastinum_window, radiomics)
+
     def freeze_early_layers(self) -> None:
         """Freeze early CNN layers for fine-tuning."""
         for path in [self.cnn.lung_path, self.cnn.med_path]:
