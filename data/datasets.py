@@ -160,6 +160,31 @@ def _load_report_assertion_targets(report_path: str, finding_to_index: Dict[str,
     )
 
 
+def _tokenize_report_text(tokenizer, text: str, max_length: int):
+    if tokenizer is None:
+        return (
+            np.zeros(max_length, dtype=np.int64),
+            np.zeros(max_length, dtype=np.int64),
+        )
+    if hasattr(tokenizer, "__call__"):
+        encoding = tokenizer(
+            text,
+            max_length=max_length,
+            padding="max_length",
+            truncation=True,
+            return_tensors="np",
+        )
+        return (
+            np.asarray(encoding["input_ids"]).squeeze(0).astype(np.int64),
+            np.asarray(encoding["attention_mask"]).squeeze(0).astype(np.int64),
+        )
+    encoding = tokenizer.encode(text, max_length=max_length)
+    return (
+        np.asarray(encoding["input_ids"], dtype=np.int64),
+        np.asarray(encoding["attention_mask"], dtype=np.int64),
+    )
+
+
 class Tier1Dataset(Dataset):
     """
     Dataset for Tier 1 training using findings-only report assertions.
@@ -503,7 +528,6 @@ class Tier2Dataset(Dataset):
                     report_data = json.load(f)
                 validate_structured_report(report_data)
                 findings_text, opinion_text = approved_report_text(report_data)
-                report_text = findings_text + "\n" + opinion_text
                 diagnosis = report_data.get('diagnosis', 'unknown')
 
                 samples.append({
@@ -511,7 +535,8 @@ class Tier2Dataset(Dataset):
                     'report_path': str(report_file),
                     'case_id': case_id,
                     'diagnosis': normalize_diagnosis_name(diagnosis or 'unknown'),
-                    'report_text': report_text,
+                    'approved_findings_text': findings_text,
+                    'approved_opinion_text': opinion_text,
                 })
             except Exception as e:
                 raise ValueError(f"Failed to load report for {case_id}: {e}") from e
@@ -572,31 +597,16 @@ class Tier2Dataset(Dataset):
         else:
             diagnosis_label = get_diagnosis_index(sample['diagnosis'])
         
-        # Tokenize report
-        if self.tokenizer:
-            # Support both custom tokenizer and HuggingFace tokenizers
-            if hasattr(self.tokenizer, '__call__'):
-                # HuggingFace tokenizer
-                encoding = self.tokenizer(
-                    sample['report_text'],
-                    max_length=self.max_report_length,
-                    padding='max_length',
-                    truncation=True,
-                    return_tensors='np',
-                )
-                report_ids = encoding['input_ids'].squeeze(0)
-                report_mask = encoding['attention_mask'].squeeze(0)
-            else:
-                # Custom tokenizer with encode method
-                encoding = self.tokenizer.encode(
-                    sample['report_text'],
-                    max_length=self.max_report_length,
-                )
-                report_ids = encoding['input_ids']
-                report_mask = encoding['attention_mask']
-        else:
-            report_ids = np.zeros(self.max_report_length, dtype=np.int64)
-            report_mask = np.zeros(self.max_report_length, dtype=np.int64)
+        approved_findings_ids, approved_findings_mask = _tokenize_report_text(
+            self.tokenizer,
+            sample["approved_findings_text"],
+            self.max_report_length,
+        )
+        opinion_ids, opinion_mask = _tokenize_report_text(
+            self.tokenizer,
+            sample["approved_opinion_text"],
+            self.max_report_length,
+        )
         
         result = {
             'lung_window': torch.from_numpy(lung_window),
@@ -608,8 +618,10 @@ class Tier2Dataset(Dataset):
             'finding_assertion_codes': torch.from_numpy(assertion_codes),
             'diagnosis_label': torch.tensor(diagnosis_label, dtype=torch.long),
             'has_hard_labels': torch.tensor(True),
-            'report_ids': torch.from_numpy(report_ids),
-            'report_mask': torch.from_numpy(report_mask),
+            'approved_findings_ids': torch.from_numpy(approved_findings_ids),
+            'approved_findings_mask': torch.from_numpy(approved_findings_mask),
+            'opinion_ids': torch.from_numpy(opinion_ids),
+            'opinion_mask': torch.from_numpy(opinion_mask),
             'case_id': sample['case_id'],
         }
         if radiomics is not None:

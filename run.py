@@ -639,6 +639,18 @@ def run_tier2_training(args, config, logger):
         except Exception as e2:
             logger.error(f"Failed to load any tokenizer: {e2}")
             raise RuntimeError("Could not load tokenizer for report generation")
+    config.model.vocab_size = int(tokenizer.vocab_size)
+    config.model.pad_token_id = int(tokenizer.pad_token_id)
+    config.model.bos_token_id = int(
+        tokenizer.bos_token_id
+        if tokenizer.bos_token_id is not None
+        else tokenizer.cls_token_id
+    )
+    config.model.eos_token_id = int(
+        tokenizer.eos_token_id
+        if tokenizer.eos_token_id is not None
+        else tokenizer.sep_token_id
+    )
 
     # Tier2Dataset expects data_dir to contain preprocessed/ and reports/ directly
     train_dataset = Tier2Dataset(
@@ -706,6 +718,7 @@ def run_tier2_training(args, config, logger):
     from training import create_tier2_trainer
     trainer = create_tier2_trainer(config, tier1_checkpoint=tier1_checkpoint, device=device)
     trainer.registry = registry
+    trainer.tokenizer = tokenizer
     
     # Store tokenizer name for inference
     if hasattr(tokenizer, 'name_or_path'):
@@ -768,8 +781,14 @@ def run_inference(args, config, logger):
     logger.info("Findings:")
     for f in results.get("predicted_findings", []):
         logger.info(f"  - {f}")
-    if "generated_report" in results:
-        logger.info(f"Report:\n{results['generated_report']}")
+    for opinion in results.get("opinion", []):
+        logger.info(
+            "Opinion %s (%.2f): %s [support: %s]",
+            opinion["rank"],
+            opinion["confidence"],
+            opinion["text"],
+            ", ".join(opinion["supporting_finding_ids"]) or "none",
+        )
 
     return results
 

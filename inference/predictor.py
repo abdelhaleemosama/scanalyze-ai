@@ -7,7 +7,17 @@ from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import logging
 
-from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner, ReportGenerator
+from models import (
+    DiagnosisReasoner,
+    FeatureExtractor,
+    FindingClassifier,
+    FindingsGenerator,
+    FindingsOnlyOpinionPipeline,
+    IndependentConfidenceCalibrator,
+    ReportGenerator,
+    validate_opinion_contract,
+    validate_opinion_tokenizer,
+)
 from preprocessing import Preprocessor
 from preprocessing.radiomics_schema import (
     resolve_radiomics_normalization_path,
@@ -46,6 +56,14 @@ class Predictor:
         radiomics_normalization_path: Optional[str] = None,
         radiomics_feature_buckets: int = 8192,
         radiomics_anatomy_buckets: int = 512,
+        opinion_candidate_count: int = 8,
+        opinion_min_candidates: int = 2,
+        opinion_max_candidates: int = 4,
+        opinion_duplicate_similarity: float = 0.8,
+        opinion_uncertain_threshold: float = 0.35,
+        opinion_calibration_temperature: float = 1.0,
+        opinion_calibration_bias: float = 0.0,
+        opinion_calibration_source_split: str = "unfitted",
     ):
         """
         Initialize predictor.
@@ -66,6 +84,7 @@ class Predictor:
         self.radiomics_normalization_path = radiomics_normalization_path
         self.radiomics_feature_buckets = radiomics_feature_buckets
         self.radiomics_anatomy_buckets = radiomics_anatomy_buckets
+        self.opinion_candidate_count = opinion_candidate_count
         
         # Models
         self.feature_extractor = feature_extractor.to(device).eval()
@@ -87,6 +106,48 @@ class Predictor:
         else:
             self.finding_names = TARGET_FINDINGS
             self.diagnosis_names = TARGET_DIAGNOSES
+        self.findings_generator = FindingsGenerator(
+            present_threshold=finding_threshold,
+            uncertain_threshold=opinion_uncertain_threshold,
+        )
+        calibrator = IndependentConfidenceCalibrator(
+            temperature=opinion_calibration_temperature,
+            bias=opinion_calibration_bias,
+            source_split=opinion_calibration_source_split,
+        )
+        self.opinion_pipeline = FindingsOnlyOpinionPipeline(
+            known_findings=self.finding_names,
+            calibrator=calibrator,
+            min_candidates=opinion_min_candidates,
+            max_candidates=opinion_max_candidates,
+            duplicate_similarity=opinion_duplicate_similarity,
+        )
+
+    def _tokenize_findings(self, findings_text: str, max_length: int):
+        if hasattr(self.tokenizer, "__call__"):
+            encoded = self.tokenizer(
+                findings_text,
+                max_length=max_length,
+                padding="max_length",
+                truncation=True,
+                return_tensors="pt",
+            )
+            return (
+                encoded["input_ids"].to(self.device),
+                encoded["attention_mask"].to(self.device),
+            )
+        encoded = self.tokenizer.encode(findings_text, max_length=max_length)
+        return (
+            torch.as_tensor(encoded["input_ids"], dtype=torch.long, device=self.device).unsqueeze(0),
+            torch.as_tensor(encoded["attention_mask"], dtype=torch.long, device=self.device).unsqueeze(0),
+        )
+
+    def _decode_candidate(self, token_ids: torch.Tensor) -> str:
+        values = token_ids.detach().cpu().tolist()
+        try:
+            return self.tokenizer.decode(values, skip_special_tokens=True).strip()
+        except TypeError:
+            return self.tokenizer.decode(np.asarray(values)).strip()
     
     @torch.no_grad()
     def predict(
@@ -200,28 +261,32 @@ class Predictor:
         results['predicted_diagnosis'] = self.diagnosis_names[diagnosis_idx[0].item()]
         results['diagnosis_confidence'] = diagnosis_probs[0, diagnosis_idx[0]].item()
         
-        # Generate report
+        # Generate and rank opinions from the findings boundary only.
         if generate_report and self.report_generator is not None and self.tokenizer is not None:
-            report_ids, attention = self.report_generator.generate(
-                features,
-                diagnosis_idx,
-                max_length=max_report_length,
-                num_beams=num_beams,
+            findings = self.findings_generator.from_probabilities(
+                self.finding_names,
+                finding_probs[0].detach().cpu().tolist(),
             )
-            
-            # Decode using HuggingFace or custom tokenizer
-            if hasattr(self.tokenizer, 'decode') and callable(self.tokenizer.decode):
-                # HuggingFace tokenizer
-                if isinstance(report_ids, torch.Tensor):
-                    report_text = self.tokenizer.decode(report_ids[0].cpu().tolist(), skip_special_tokens=True)
-                else:
-                    report_text = self.tokenizer.decode(report_ids[0], skip_special_tokens=True)
-            else:
-                # Custom tokenizer
-                report_text = self.tokenizer.decode(report_ids[0].cpu().numpy())
-            
-            results['generated_report'] = report_text
-            results['attention_weights'] = attention
+            findings_ids, findings_mask = self._tokenize_findings(
+                findings["text"],
+                max_report_length,
+            )
+            candidate_ids, raw_scores = self.report_generator.generate_candidates(
+                findings_ids,
+                findings_mask=findings_mask,
+                max_length=max_report_length,
+                candidate_count=max(self.opinion_candidate_count, num_beams, 5),
+            )
+            candidates = [
+                {
+                    "text": self._decode_candidate(token_ids),
+                    "raw_score": float(raw_score),
+                }
+                for token_ids, raw_score in zip(candidate_ids[0], raw_scores[0])
+            ]
+            opinion_output = self.opinion_pipeline.build_output(findings, candidates)
+            results["findings"] = opinion_output["findings"]
+            results["opinion"] = opinion_output["opinion"]
         
         return results
     
@@ -436,16 +501,21 @@ def load_model_for_inference(
     
     report_generator = None
     if include_report_generator:
+        validate_opinion_contract(checkpoint.get("opinion_contract"))
+        tokenizer_contract = checkpoint["opinion_contract"]["tokenizer"]
         report_generator = ReportGenerator(
-            feature_dim=config.model.fused_feature_dim,
-            num_diagnoses=num_diagnoses,
-            vocab_size=config.model.vocab_size,
+            vocab_size=tokenizer_contract["vocab_size"],
             d_model=config.model.decoder_dim,
             nhead=config.model.decoder_heads,
+            num_encoder_layers=config.model.findings_encoder_layers,
             num_decoder_layers=config.model.decoder_layers,
             dim_feedforward=config.model.decoder_ff_dim,
             dropout=0.0,
             max_length=config.model.max_report_length,
+            pad_token_id=tokenizer_contract["pad_token_id"],
+            bos_token_id=tokenizer_contract["bos_token_id"],
+            eos_token_id=tokenizer_contract["eos_token_id"],
+            diversity_penalty=checkpoint["opinion_contract"]["diversity_penalty"],
         )
     
     # Load model weights
@@ -488,8 +558,12 @@ def load_model_for_inference(
     finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
     diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
     
-    if report_generator and 'report_generator_state_dict' in checkpoint:
-        report_generator.load_state_dict(checkpoint['report_generator_state_dict'])
+    if report_generator:
+        if 'opinion_candidate_generator_state_dict' not in checkpoint:
+            raise ValueError("Checkpoint is missing findings-only opinion model weights")
+        report_generator.load_state_dict(
+            checkpoint['opinion_candidate_generator_state_dict']
+        )
     
     logger.info(f"Loaded model from {checkpoint_path}")
     
@@ -539,6 +613,10 @@ def load_model_for_inference(
         vocab_file = getattr(config.data, 'vocab_file', None)
         tokenizer = ReportTokenizer(vocab_path=vocab_file) if vocab_file else ReportTokenizer()
     
+    opinion_contract = checkpoint.get("opinion_contract", {})
+    if include_report_generator:
+        validate_opinion_tokenizer(tokenizer, opinion_contract)
+    calibration = opinion_contract.get("calibration", {})
     return Predictor(
         feature_extractor=feature_extractor,
         finding_classifier=finding_classifier,
@@ -551,4 +629,37 @@ def load_model_for_inference(
         radiomics_normalization_path=config.data.radiomics_normalization_path,
         radiomics_feature_buckets=config.data.radiomics_feature_buckets,
         radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
+        opinion_candidate_count=opinion_contract.get(
+            "candidate_count",
+            config.tier2.opinion_candidate_count,
+        ),
+        opinion_min_candidates=opinion_contract.get(
+            "min_returned_candidates",
+            config.tier2.opinion_min_candidates,
+        ),
+        opinion_max_candidates=opinion_contract.get(
+            "max_returned_candidates",
+            config.tier2.opinion_max_candidates,
+        ),
+        finding_threshold=opinion_contract.get(
+            "present_threshold",
+            config.tier2.opinion_present_threshold,
+        ),
+        opinion_duplicate_similarity=opinion_contract.get(
+            "duplicate_similarity",
+            config.tier2.opinion_duplicate_similarity,
+        ),
+        opinion_uncertain_threshold=opinion_contract.get(
+            "uncertain_threshold",
+            config.tier2.opinion_uncertain_threshold,
+        ),
+        opinion_calibration_temperature=calibration.get(
+            "temperature",
+            config.tier2.opinion_calibration_temperature,
+        ),
+        opinion_calibration_bias=calibration.get(
+            "bias",
+            config.tier2.opinion_calibration_bias,
+        ),
+        opinion_calibration_source_split=calibration.get("source_split", "unfitted"),
     )

@@ -247,8 +247,8 @@ def interpret_predictions(
 
 def get_attention_maps(
     report_generator,
-    features: torch.Tensor,
-    diagnosis_idx: torch.Tensor,
+    findings_ids: torch.Tensor,
+    findings_mask: torch.Tensor,
     generated_tokens: torch.Tensor,
 ) -> np.ndarray:
     """
@@ -256,8 +256,8 @@ def get_attention_maps(
     
     Args:
         report_generator: Report generation model
-        features: Visual features
-        diagnosis_idx: Diagnosis indices
+        findings_ids: Findings token IDs
+        findings_mask: Findings attention mask
         generated_tokens: Generated token IDs
         
     Returns:

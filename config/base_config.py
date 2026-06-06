@@ -77,6 +77,7 @@ class ModelConfig:
     diagnosis_dropout: float = 0.3
     
     # Report Generator
+    findings_encoder_layers: int = 3
     decoder_layers: int = 6
     decoder_heads: int = 8
     decoder_dim: int = 512
@@ -84,6 +85,9 @@ class ModelConfig:
     decoder_dropout: float = 0.1
     max_report_length: int = 512
     vocab_size: int = 30522  # BERT/BioClinicalBERT vocab size
+    pad_token_id: int = 0
+    bos_token_id: int = 101
+    eos_token_id: int = 102
 
 
 @dataclass
@@ -145,6 +149,20 @@ class Tier2TrainingConfig(TrainingConfig):
     report_loss_weight: float = 1.0
     soft_label_weight: float = 0.2
     hard_label_weight: float = 0.8
+
+    # Findings-only ranked opinions
+    opinion_candidate_count: int = 8
+    opinion_diversity_penalty: float = 0.3
+    opinion_min_candidates: int = 2
+    opinion_max_candidates: int = 4
+    opinion_duplicate_similarity: float = 0.8
+    opinion_present_threshold: float = 0.5
+    opinion_uncertain_threshold: float = 0.35
+    opinion_scheduled_sampling_start_epoch: int = 3
+    opinion_scheduled_sampling_full_epoch: int = 20
+    opinion_scheduled_sampling_max_probability: float = 1.0
+    opinion_calibration_temperature: float = 1.0
+    opinion_calibration_bias: float = 0.0
     
     # Layer freezing
     freeze_layers: List[str] = field(default_factory=lambda: ['layer1', 'layer2', 'layer3'])

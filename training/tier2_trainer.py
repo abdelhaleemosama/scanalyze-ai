@@ -17,8 +17,12 @@ from models import (
     FeatureExtractor,
     FindingClassifier,
     DiagnosisReasoner,
+    FindingsGenerator,
     ReportGenerator,
+    build_opinion_contract,
+    deterministic_scheduled_sampling_choice,
     resolve_pretrained_manifest,
+    validate_opinion_contract,
 )
 
 logger = logging.getLogger(__name__)
@@ -77,11 +81,123 @@ class Tier2Trainer(Trainer):
             use_soft_labels=False,  # Use hard labels for Tier 2
             pad_token_id=0,
         )
+        self.findings_generator = FindingsGenerator(
+            present_threshold=config.tier2.opinion_present_threshold,
+            uncertain_threshold=config.tier2.opinion_uncertain_threshold,
+        )
     
     def freeze_early_layers(self):
         """Freeze early CNN layers for fine-tuning."""
         self.feature_extractor.freeze_early_layers()
         logger.info("Froze early CNN layers for fine-tuning")
+
+    def scheduled_sampling_probability(self) -> float:
+        """Return the deterministic generated-findings probability for this epoch."""
+        start = int(self.config.tier2.opinion_scheduled_sampling_start_epoch)
+        full = int(self.config.tier2.opinion_scheduled_sampling_full_epoch)
+        maximum = float(self.config.tier2.opinion_scheduled_sampling_max_probability)
+        if self.current_epoch < start:
+            return 0.0
+        if full <= start:
+            return maximum
+        progress = min(1.0, (self.current_epoch - start) / (full - start))
+        return maximum * progress
+
+    def _generated_findings_tokens(
+        self,
+        finding_probs: torch.Tensor,
+        sequence_length: int,
+        device: torch.device,
+    ):
+        """Convert predicted findings to the only input accepted by the opinion model."""
+        if not hasattr(self, "registry") or self.registry is None:
+            raise RuntimeError("Generated-findings opinion input requires a DataRegistry")
+        if not hasattr(self, "tokenizer") or self.tokenizer is None:
+            raise RuntimeError("Generated-findings opinion input requires the Tier 2 tokenizer")
+
+        texts = [
+            self.findings_generator.from_probabilities(
+                self.registry.findings,
+                probabilities,
+            )["text"]
+            for probabilities in finding_probs.detach().cpu().tolist()
+        ]
+        if hasattr(self.tokenizer, "__call__"):
+            encoded = self.tokenizer(
+                texts,
+                max_length=sequence_length,
+                padding="max_length",
+                truncation=True,
+                return_tensors="pt",
+            )
+            return (
+                encoded["input_ids"].to(device),
+                encoded["attention_mask"].to(device),
+            )
+
+        ids = []
+        masks = []
+        for text in texts:
+            encoded = self.tokenizer.encode(text, max_length=sequence_length)
+            ids.append(torch.as_tensor(encoded["input_ids"], dtype=torch.long))
+            masks.append(torch.as_tensor(encoded["attention_mask"], dtype=torch.long))
+        return torch.stack(ids).to(device), torch.stack(masks).to(device)
+
+    def _select_opinion_findings(
+        self,
+        batch: Dict[str, torch.Tensor],
+        finding_probs: torch.Tensor,
+        force_generated: bool = False,
+    ):
+        approved_ids = batch["approved_findings_ids"]
+        approved_mask = batch["approved_findings_mask"]
+        probability = 1.0 if force_generated else self.scheduled_sampling_probability()
+        if probability <= 0.0 or (not self.model.training and not force_generated):
+            return approved_ids, approved_mask
+
+        generated_ids, generated_mask = self._generated_findings_tokens(
+            finding_probs,
+            approved_ids.size(1),
+            approved_ids.device,
+        )
+        if force_generated or probability >= 1.0:
+            return generated_ids, generated_mask
+
+        case_ids = batch.get("case_id", [str(index) for index in range(approved_ids.size(0))])
+        selectors = []
+        for case_id in case_ids:
+            selectors.append(
+                deterministic_scheduled_sampling_choice(
+                    self.current_epoch,
+                    str(case_id),
+                    probability,
+                )
+            )
+        selector = torch.tensor(selectors, device=approved_ids.device).unsqueeze(1)
+        return (
+            torch.where(selector, generated_ids, approved_ids),
+            torch.where(selector, generated_mask, approved_mask),
+        )
+
+    def _opinion_contract(self) -> Dict:
+        return build_opinion_contract(
+            candidate_count=self.config.tier2.opinion_candidate_count,
+            min_candidates=self.config.tier2.opinion_min_candidates,
+            max_candidates=self.config.tier2.opinion_max_candidates,
+            calibration={
+                "temperature": self.config.tier2.opinion_calibration_temperature,
+                "bias": self.config.tier2.opinion_calibration_bias,
+                "source_split": "unfitted",
+            },
+            duplicate_similarity=self.config.tier2.opinion_duplicate_similarity,
+            diversity_penalty=self.config.tier2.opinion_diversity_penalty,
+            present_threshold=self.config.tier2.opinion_present_threshold,
+            uncertain_threshold=self.config.tier2.opinion_uncertain_threshold,
+            vocab_size=self.report_generator.output_proj.out_features,
+            pad_token_id=self.report_generator.pad_token_id,
+            bos_token_id=self.report_generator.bos_token_id,
+            eos_token_id=self.report_generator.eos_token_id,
+        )
     
     def _compute_loss(
         self,
@@ -109,23 +225,24 @@ class Tier2Trainer(Trainer):
         finding_probs = torch.sigmoid(finding_logits)
         diagnosis_logits = self.diagnosis_reasoner(finding_probs.detach())
         
-        # Report generation (if available)
+        # Opinion generation from findings text only (if available).
         report_logits = None
         report_targets = None
         
-        if 'report_ids' in batch and self.report_generator is not None:
-            # Teacher forcing: input is report_ids[:-1], target is report_ids[1:]
-            report_input = batch['report_ids'][:, :-1]
-            report_targets = batch['report_ids'][:, 1:]
-            report_mask = batch.get('report_mask', None)
-            if report_mask is not None:
-                report_mask = report_mask[:, :-1]
-            
+        if 'opinion_ids' in batch and self.report_generator is not None:
+            findings_ids, findings_mask = self._select_opinion_findings(
+                batch,
+                finding_probs,
+            )
+            report_input = batch['opinion_ids'][:, :-1]
+            report_targets = batch['opinion_ids'][:, 1:]
+            report_mask = batch.get('opinion_mask', None)
+            report_mask = report_mask[:, :-1] if report_mask is not None else None
             report_logits = self.report_generator(
-                features,
-                batch['diagnosis_label'],
-                report_input,
-                report_mask,
+                findings_ids=findings_ids,
+                target_ids=report_input,
+                findings_mask=findings_mask,
+                target_mask=report_mask,
             )
         
         # Compute combined loss
@@ -139,6 +256,30 @@ class Tier2Trainer(Trainer):
             report_targets=report_targets,
             has_hard_labels=batch.get('has_hard_labels'),
         )
+
+        # Validation records both approved-findings and generated-findings opinion loss.
+        if (
+            not self.model.training
+            and report_targets is not None
+            and self.report_generator is not None
+        ):
+            generated_ids, generated_mask = self._select_opinion_findings(
+                batch,
+                finding_probs,
+                force_generated=True,
+            )
+            generated_logits = self.report_generator(
+                findings_ids=generated_ids,
+                target_ids=batch['opinion_ids'][:, :-1],
+                findings_mask=generated_mask,
+                target_mask=batch.get('opinion_mask', None)[:, :-1]
+                if batch.get('opinion_mask', None) is not None
+                else None,
+            )
+            losses["generated_findings_opinion_loss"] = self.loss_fn.report_loss_fn(
+                generated_logits.reshape(-1, generated_logits.size(-1)),
+                report_targets.reshape(-1).long(),
+            )
         
         return losses
     
@@ -172,13 +313,13 @@ class Tier2Trainer(Trainer):
             'features': features,
         }
     
-    def generate_report(
+    def generate_opinions(
         self,
         batch: Dict[str, torch.Tensor],
         max_length: int = 512,
-        num_beams: int = 5,
-    ) -> torch.Tensor:
-        """Generate report for a batch."""
+        candidate_count: Optional[int] = None,
+    ):
+        """Generate diverse opinion candidates from generated findings text."""
         self.model.eval()
         
         with torch.no_grad():
@@ -196,15 +337,35 @@ class Tier2Trainer(Trainer):
                 radiomics_quality=batch.get('radiomics_quality'),
                 radiomics_mask=batch.get('radiomics_mask'),
             )
-            
-            generated_ids, _ = self.report_generator.generate(
-                features,
-                batch['diagnosis_label'],
-                max_length=max_length,
-                num_beams=num_beams,
+            finding_probs = torch.sigmoid(self.finding_classifier(features))
+            findings_ids, findings_mask = self._generated_findings_tokens(
+                finding_probs,
+                batch["approved_findings_ids"].size(1),
+                batch["approved_findings_ids"].device,
             )
-        
-        return generated_ids
+            generated_ids, scores = self.report_generator.generate_candidates(
+                findings_ids,
+                findings_mask=findings_mask,
+                max_length=max_length,
+                candidate_count=candidate_count
+                or self.config.tier2.opinion_candidate_count,
+            )
+
+        return generated_ids, scores
+
+    def generate_report(
+        self,
+        batch: Dict[str, torch.Tensor],
+        max_length: int = 512,
+        num_beams: int = 8,
+    ) -> torch.Tensor:
+        """Compatibility helper returning the best findings-only opinion."""
+        candidates, _ = self.generate_opinions(
+            batch,
+            max_length=max_length,
+            candidate_count=max(5, num_beams),
+        )
+        return candidates[:, 0]
     
     def save_checkpoint(self, filename: str, is_best: bool = False):
         """Save checkpoint with all model states."""
@@ -214,7 +375,7 @@ class Tier2Trainer(Trainer):
             'feature_extractor_state_dict': self.feature_extractor.state_dict(),
             'finding_classifier_state_dict': self.finding_classifier.state_dict(),
             'diagnosis_reasoner_state_dict': self.diagnosis_reasoner.state_dict(),
-            'report_generator_state_dict': self.report_generator.state_dict(),
+            'opinion_candidate_generator_state_dict': self.report_generator.state_dict(),
             'optimizer_state_dict': self.optimizer.state_dict(),
             'best_val_loss': self.best_val_loss,
             'history': self.history,
@@ -229,6 +390,7 @@ class Tier2Trainer(Trainer):
                 self.config.data.radiomics_anatomy_buckets,
                 self.config.model.radiomics_ablation_mode,
             ),
+            'opinion_contract': self._opinion_contract(),
         }
         
         if self.scheduler:
@@ -260,6 +422,7 @@ class Tier2Trainer(Trainer):
             self.config.data.radiomics_anatomy_buckets,
             self.config.model.radiomics_ablation_mode,
         )
+        validate_opinion_contract(checkpoint.get("opinion_contract"))
         
         self.feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
         self.feature_extractor.set_pretrained_initialization_report(
@@ -268,8 +431,11 @@ class Tier2Trainer(Trainer):
         self.finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         self.diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
         
-        if 'report_generator_state_dict' in checkpoint:
-            self.report_generator.load_state_dict(checkpoint['report_generator_state_dict'])
+        if 'opinion_candidate_generator_state_dict' not in checkpoint:
+            raise ValueError("Checkpoint is missing findings-only opinion model weights")
+        self.report_generator.load_state_dict(
+            checkpoint['opinion_candidate_generator_state_dict']
+        )
         
         if load_optimizer and 'optimizer_state_dict' in checkpoint:
             self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
@@ -363,15 +529,18 @@ def create_tier2_trainer(
     ).to(device)
     
     report_generator = ReportGenerator(
-        feature_dim=config.model.fused_feature_dim,
-        num_diagnoses=config.data.num_diagnoses,
         vocab_size=config.model.vocab_size,
         d_model=config.model.decoder_dim,
         nhead=config.model.decoder_heads,
+        num_encoder_layers=config.model.findings_encoder_layers,
         num_decoder_layers=config.model.decoder_layers,
         dim_feedforward=config.model.decoder_ff_dim,
         dropout=config.model.decoder_dropout,
         max_length=config.model.max_report_length,
+        pad_token_id=config.model.pad_token_id,
+        bos_token_id=config.model.bos_token_id,
+        eos_token_id=config.model.eos_token_id,
+        diversity_penalty=config.tier2.opinion_diversity_penalty,
     ).to(device)
     
     # Load Tier 1 checkpoint if provided
