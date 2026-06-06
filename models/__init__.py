@@ -6,6 +6,7 @@ from .fusion import LateFusion
 from .finding_classifier import FindingClassifier
 from .diagnosis_reasoner import DiagnosisReasoner
 from .report_generator import ReportGenerator
+from .pretrained import PretrainedArtifactManifest, resolve_pretrained_manifest
 
 __all__ = [
     'FeatureExtractor',
@@ -15,4 +16,6 @@ __all__ = [
     'FindingClassifier',
     'DiagnosisReasoner',
     'ReportGenerator',
+    'PretrainedArtifactManifest',
+    'resolve_pretrained_manifest',
 ]

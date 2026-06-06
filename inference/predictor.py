@@ -284,7 +284,7 @@ def load_model_for_inference(
     # Create models
     feature_extractor = FeatureExtractor(
         backbone=config.model.backbone,
-        pretrained=False,  # Will load weights
+        initialization_mode="random_init_for_ablation",
         cnn_output_dim=config.model.cnn_feature_dim * 2,
         radiomics_input_dim=config.data.radiomics_features_dim,
         radiomics_hidden_dim=config.model.radiomics_hidden_dim,
@@ -354,6 +354,10 @@ def load_model_for_inference(
         logger.info("✓ Partial load successful - architecture mismatch handled")
 
     feature_extractor.enable_multiseries = bool(checkpoint_has_multiseries)
+    if checkpoint.get('pretrained_initialization') is not None:
+        feature_extractor.set_pretrained_initialization_report(
+            checkpoint['pretrained_initialization']
+        )
     if not feature_extractor.enable_multiseries:
         logger.warning(
             "Checkpoint has no multi-series attention weights; inference will use legacy first-series features"

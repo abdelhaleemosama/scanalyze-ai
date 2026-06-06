@@ -42,7 +42,12 @@ class ModelConfig:
     """Model architecture configuration."""
     # Feature Extractor
     backbone: str = "resnet50"
-    pretrained_weights: str = "medicalnet"  # or 'imagenet' or None
+    initialization_mode: str = "verified_pretrained"
+    pretrained_manifest_path: Optional[str] = None
+    freeze_pretrained_backbone: bool = True
+    unfreeze_layer4: bool = True
+    unfreeze_earlier_layers: bool = False
+    backbone_learning_rate_multiplier: float = 0.1
     cnn_feature_dim: int = 2048
     
     # Fusion

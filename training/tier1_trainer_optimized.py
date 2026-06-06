@@ -28,7 +28,12 @@ from .trainer_optimized import (
     get_cosine_schedule_with_warmup, compile_model
 )
 from .losses import MaskedAssertionBCE
-from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner
+from models import (
+    FeatureExtractor,
+    FindingClassifier,
+    DiagnosisReasoner,
+    resolve_pretrained_manifest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -456,6 +461,8 @@ class OptimizedTier1Trainer(OptimizedTrainer):
             'optimizer_state_dict': self.optimizer.state_dict(),
             'best_val_loss': self.best_val_loss,
             'history': self.history,
+            'pretrained_initialization': self.feature_extractor.get_pretrained_initialization_report(),
+            'parameter_trainability': self.feature_extractor.parameter_trainability_report(),
             'model_input_mode': 'multi_series',
             'max_series_count': int(getattr(getattr(self.config, 'data', None), 'max_series_count', 4)),
             'config': self.config.to_dict() if hasattr(self.config, 'to_dict') else {},
@@ -502,6 +509,9 @@ class OptimizedTier1Trainer(OptimizedTrainer):
         checkpoint = torch.load(path, map_location=self.device)
         
         self.feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+        self.feature_extractor.set_pretrained_initialization_report(
+            checkpoint.get('pretrained_initialization')
+        )
         self.finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         self.diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
         
@@ -554,10 +564,16 @@ def create_optimized_tier1_trainer(config, device: str = 'cuda') -> OptimizedTie
     Returns:
         Configured OptimizedTier1Trainer
     """
+    manifest = resolve_pretrained_manifest(
+        config.model.initialization_mode,
+        config.model.pretrained_manifest_path,
+    )
+
     # Create models
     feature_extractor = FeatureExtractor(
         backbone=config.model.backbone,
-        pretrained=True,
+        initialization_mode=config.model.initialization_mode,
+        pretrained_manifest=manifest,
         cnn_output_dim=config.model.cnn_feature_dim * 2,
         radiomics_input_dim=config.data.radiomics_features_dim,
         radiomics_hidden_dim=config.model.radiomics_hidden_dim,
@@ -565,6 +581,11 @@ def create_optimized_tier1_trainer(config, device: str = 'cuda') -> OptimizedTie
         fused_dim=config.model.fused_feature_dim,
         dropout=config.model.finding_dropout,
     ).to(device)
+    feature_extractor.configure_backbone_trainability(
+        freeze_pretrained_backbone=config.model.freeze_pretrained_backbone,
+        unfreeze_layer4=config.model.unfreeze_layer4,
+        unfreeze_earlier_layers=config.model.unfreeze_earlier_layers,
+    )
     
     finding_classifier = FindingClassifier(
         input_dim=config.model.fused_feature_dim,
@@ -581,15 +602,19 @@ def create_optimized_tier1_trainer(config, device: str = 'cuda') -> OptimizedTie
     ).to(device)
     
     # Create optimizer
-    all_params = (
-        list(feature_extractor.parameters()) +
-        list(finding_classifier.parameters()) +
-        list(diagnosis_reasoner.parameters())
-    )
-    
     optimizer = torch.optim.AdamW(
-        all_params,
-        lr=config.tier1.learning_rate,
+        [
+            {
+                'params': [p for p in feature_extractor.backbone_parameters() if p.requires_grad],
+                'lr': config.tier1.learning_rate * config.model.backbone_learning_rate_multiplier,
+            },
+            {
+                'params': [p for p in feature_extractor.non_backbone_parameters() if p.requires_grad],
+                'lr': config.tier1.learning_rate,
+            },
+            {'params': finding_classifier.parameters(), 'lr': config.tier1.learning_rate},
+            {'params': diagnosis_reasoner.parameters(), 'lr': config.tier1.learning_rate},
+        ],
         weight_decay=config.tier1.weight_decay,
     )
     

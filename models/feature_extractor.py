@@ -1,10 +1,16 @@
-"""3D CNN Feature Extractor with MedicalNet pretrained weights."""
+"""3D CNN feature extractor with explicit, verified initialization."""
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from typing import Optional, Tuple
+from typing import Dict, Optional, Tuple
 import logging
+
+from .pretrained import (
+    PretrainedArtifactManifest,
+    load_verified_pretrained,
+    random_initialization_report,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -198,113 +204,60 @@ class ResNet3D(nn.Module):
         return x
 
 
-def resnet50_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
+def _initialize_backbone(
+    model: ResNet3D,
+    architecture: str,
+    initialization_mode: str,
+    pretrained_manifest: Optional[PretrainedArtifactManifest],
+) -> Dict:
+    if initialization_mode == "verified_pretrained":
+        if pretrained_manifest is None:
+            raise ValueError("verified_pretrained requires a PretrainedArtifactManifest")
+        return load_verified_pretrained(model, pretrained_manifest, architecture)
+    if initialization_mode == "random_init_for_ablation":
+        if pretrained_manifest is not None:
+            raise ValueError("random_init_for_ablation cannot use a pretrained manifest")
+        return random_initialization_report(architecture)
+    raise ValueError(f"Unsupported initialization_mode: {initialization_mode}")
+
+
+def resnet50_3d(
+    initialization_mode: str = "random_init_for_ablation",
+    pretrained_manifest: Optional[PretrainedArtifactManifest] = None,
+    **kwargs,
+) -> Tuple[ResNet3D, Dict]:
     """ResNet-50 3D model."""
     model = ResNet3D(Bottleneck3D, [3, 4, 6, 3], **kwargs)
-    if pretrained:
-        _load_medicalnet_weights(model, 'resnet50')
-    return model
+    report = _initialize_backbone(
+        model, "resnet50", initialization_mode, pretrained_manifest
+    )
+    return model, report
 
 
-def resnet34_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
+def resnet34_3d(
+    initialization_mode: str = "random_init_for_ablation",
+    pretrained_manifest: Optional[PretrainedArtifactManifest] = None,
+    **kwargs,
+) -> Tuple[ResNet3D, Dict]:
     """ResNet-34 3D model."""
     model = ResNet3D(BasicBlock3D, [3, 4, 6, 3], **kwargs)
-    if pretrained:
-        _load_medicalnet_weights(model, 'resnet34')
-    return model
+    report = _initialize_backbone(
+        model, "resnet34", initialization_mode, pretrained_manifest
+    )
+    return model, report
 
 
-def resnet18_3d(pretrained: bool = False, **kwargs) -> ResNet3D:
+def resnet18_3d(
+    initialization_mode: str = "random_init_for_ablation",
+    pretrained_manifest: Optional[PretrainedArtifactManifest] = None,
+    **kwargs,
+) -> Tuple[ResNet3D, Dict]:
     """ResNet-18 3D model."""
     model = ResNet3D(BasicBlock3D, [2, 2, 2, 2], **kwargs)
-    if pretrained:
-        _load_medicalnet_weights(model, 'resnet18')
-    return model
-
-
-def _load_medicalnet_weights(model: ResNet3D, architecture: str) -> None:
-    """
-    Load pretrained weights for 3D ResNet.
-    
-    Tries in order:
-    1. MONAI pretrained weights (recommended, auto-downloads)
-    2. MedicalNet weights (if manually downloaded)
-    3. Random initialization (fallback)
-    """
-    # Try MONAI first (recommended)
-    try:
-        from monai.networks.nets import resnet50 as monai_resnet50
-        logger.info("Attempting to load MONAI pretrained weights...")
-        
-        # Load MONAI pretrained model with correct parameters
-        monai_model = monai_resnet50(
-            pretrained=True,
-            spatial_dims=3,
-            n_input_channels=1,  # MONAI requirement
-            feed_forward=False,  # MONAI requirement for pretrained weights
-            shortcut_type='B',  # Required for MedicalNet pretrained
-            bias_downsample=False,  # Required for MedicalNet pretrained
-            num_classes=1000
-        )
-        
-        # Transfer weights to our model
-        monai_dict = monai_model.state_dict()
-        model_dict = model.state_dict()
-        
-        # Match and transfer compatible layers (skip first conv if channel mismatch)
-        pretrained_dict = {}
-        for k, v in monai_dict.items():
-            our_key = k
-            if our_key in model_dict:
-                # Skip first conv layer if input channels don't match
-                if 'conv1.weight' in k and v.shape[1] != model_dict[our_key].shape[1]:
-                    logger.info(f"Skipping {k} due to channel mismatch: {v.shape} vs {model_dict[our_key].shape}")
-                    continue
-                # Transfer if shapes match
-                if v.shape == model_dict[our_key].shape:
-                    pretrained_dict[our_key] = v
-        
-        if pretrained_dict:
-            model_dict.update(pretrained_dict)
-            model.load_state_dict(model_dict)
-            logger.info(f"✓ Loaded MONAI pretrained weights: {len(pretrained_dict)}/{len(model_dict)} layers")
-            logger.info("  Note: First conv layer initialized randomly due to channel mismatch (expected)")
-            return
-        else:
-            logger.warning("MONAI weights shape mismatch, trying MedicalNet...")
-            
-    except ImportError:
-        logger.info("MONAI not installed, trying MedicalNet weights...")
-    except Exception as e:
-        logger.warning(f"MONAI weight loading failed: {e}, trying MedicalNet...")
-    
-    # Fallback to MedicalNet weights
-    try:
-        import os
-        weights_dir = os.environ.get('MEDICALNET_WEIGHTS_DIR', './weights')
-        weights_path = f"{weights_dir}/medicalnet_{architecture}.pth"
-        
-        if os.path.exists(weights_path):
-            state_dict = torch.load(weights_path, map_location='cpu', weights_only=False)
-            # Handle different state dict formats
-            if 'state_dict' in state_dict:
-                state_dict = state_dict['state_dict']
-            
-            # Remove module prefix if present
-            state_dict = {k.replace('module.', ''): v for k, v in state_dict.items()}
-            
-            # Load with partial matching
-            model_dict = model.state_dict()
-            pretrained_dict = {k: v for k, v in state_dict.items() 
-                            if k in model_dict and v.shape == model_dict[k].shape}
-            model_dict.update(pretrained_dict)
-            model.load_state_dict(model_dict)
-            logger.info(f"✓ Loaded MedicalNet weights: {len(pretrained_dict)}/{len(model_dict)} layers")
-        else:
-            logger.warning(f"MedicalNet weights not found at {weights_path}, using random init")
-    except Exception as e:
-        logger.warning(f"Failed to load MedicalNet weights: {e}")
-        logger.warning("Using random initialization - training may be unstable with small datasets")
+    report = _initialize_backbone(
+        model, "resnet18", initialization_mode, pretrained_manifest
+    )
+    return model, report
 
 
 class DualPathCNN(nn.Module):
@@ -315,23 +268,48 @@ class DualPathCNN(nn.Module):
     def __init__(
         self,
         backbone: str = "resnet50",
-        pretrained: bool = True,
+        initialization_mode: str = "verified_pretrained",
+        pretrained_manifest: Optional[PretrainedArtifactManifest] = None,
         output_dim: int = 2048,
     ):
         super().__init__()
         
         # Create two parallel backbones
         if backbone == "resnet50":
-            self.lung_path = resnet50_3d(pretrained=pretrained, in_channels=1)
-            self.med_path = resnet50_3d(pretrained=pretrained, in_channels=1)
+            self.lung_path, lung_report = resnet50_3d(
+                initialization_mode=initialization_mode,
+                pretrained_manifest=pretrained_manifest,
+                in_channels=1,
+            )
+            self.med_path, med_report = resnet50_3d(
+                initialization_mode=initialization_mode,
+                pretrained_manifest=pretrained_manifest,
+                in_channels=1,
+            )
             backbone_dim = 2048
         elif backbone == "resnet34":
-            self.lung_path = resnet34_3d(pretrained=pretrained, in_channels=1)
-            self.med_path = resnet34_3d(pretrained=pretrained, in_channels=1)
+            self.lung_path, lung_report = resnet34_3d(
+                initialization_mode=initialization_mode,
+                pretrained_manifest=pretrained_manifest,
+                in_channels=1,
+            )
+            self.med_path, med_report = resnet34_3d(
+                initialization_mode=initialization_mode,
+                pretrained_manifest=pretrained_manifest,
+                in_channels=1,
+            )
             backbone_dim = 512
         elif backbone == "resnet18":
-            self.lung_path = resnet18_3d(pretrained=pretrained, in_channels=1)
-            self.med_path = resnet18_3d(pretrained=pretrained, in_channels=1)
+            self.lung_path, lung_report = resnet18_3d(
+                initialization_mode=initialization_mode,
+                pretrained_manifest=pretrained_manifest,
+                in_channels=1,
+            )
+            self.med_path, med_report = resnet18_3d(
+                initialization_mode=initialization_mode,
+                pretrained_manifest=pretrained_manifest,
+                in_channels=1,
+            )
             backbone_dim = 512
         else:
             raise ValueError(f"Unknown backbone: {backbone}")
@@ -342,6 +320,12 @@ class DualPathCNN(nn.Module):
         
         self.backbone_dim = backbone_dim
         self.output_dim = output_dim
+        self.initialization_report = {
+            "initialization_mode": initialization_mode,
+            "backbone": backbone,
+            "lung_path": lung_report,
+            "mediastinum_path": med_report,
+        }
         
         # Optional projection
         if output_dim != backbone_dim * 2:
@@ -394,7 +378,8 @@ class FeatureExtractor(nn.Module):
     def __init__(
         self,
         backbone: str = "resnet50",
-        pretrained: bool = True,
+        initialization_mode: str = "verified_pretrained",
+        pretrained_manifest: Optional[PretrainedArtifactManifest] = None,
         cnn_output_dim: int = 4096,
         radiomics_input_dim: int = 1500,
         radiomics_hidden_dim: int = 512,
@@ -407,7 +392,8 @@ class FeatureExtractor(nn.Module):
         # CNN for image features
         self.cnn = DualPathCNN(
             backbone=backbone,
-            pretrained=pretrained,
+            initialization_mode=initialization_mode,
+            pretrained_manifest=pretrained_manifest,
             output_dim=cnn_output_dim,
         )
         
@@ -521,13 +507,66 @@ class FeatureExtractor(nn.Module):
 
         return self._forward_single_series(lung_window, mediastinum_window, radiomics)
 
-    def freeze_early_layers(self) -> None:
-        """Freeze early CNN layers for fine-tuning."""
+    def get_pretrained_initialization_report(self) -> Dict:
+        return self.cnn.initialization_report
+
+    def set_pretrained_initialization_report(self, report: Dict) -> None:
+        if not isinstance(report, dict) or "initialization_mode" not in report:
+            raise ValueError("Checkpoint lacks a valid pretrained initialization report")
+        self.cnn.initialization_report = report
+
+    def configure_backbone_trainability(
+        self,
+        freeze_pretrained_backbone: bool = True,
+        unfreeze_layer4: bool = True,
+        unfreeze_earlier_layers: bool = False,
+    ) -> Dict[str, int]:
+        """Apply the controlled backbone freeze/unfreeze policy."""
         for path in [self.cnn.lung_path, self.cnn.med_path]:
-            for name, param in path.named_parameters():
-                if any(layer in name for layer in ['conv1', 'bn1', 'layer1', 'layer2', 'layer3']):
-                    param.requires_grad = False
-        logger.info("Froze early CNN layers")
+            for parameter in path.parameters():
+                parameter.requires_grad = not freeze_pretrained_backbone
+            if freeze_pretrained_backbone and unfreeze_layer4:
+                for parameter in path.layer4.parameters():
+                    parameter.requires_grad = True
+            if unfreeze_earlier_layers:
+                for parameter in path.parameters():
+                    parameter.requires_grad = True
+
+        report = self.parameter_trainability_report()
+        logger.info("Feature extractor parameter trainability: %s", report)
+        return report
+
+    def backbone_parameters(self):
+        for path in [self.cnn.lung_path, self.cnn.med_path]:
+            yield from path.parameters()
+
+    def non_backbone_parameters(self):
+        backbone_ids = {id(parameter) for parameter in self.backbone_parameters()}
+        for parameter in self.parameters():
+            if id(parameter) not in backbone_ids:
+                yield parameter
+
+    def parameter_trainability_report(self) -> Dict[str, int]:
+        backbone = list(self.backbone_parameters())
+        non_backbone = list(self.non_backbone_parameters())
+        return {
+            "backbone_trainable": sum(p.numel() for p in backbone if p.requires_grad),
+            "backbone_frozen": sum(p.numel() for p in backbone if not p.requires_grad),
+            "adapters_and_heads_trainable": sum(
+                p.numel() for p in non_backbone if p.requires_grad
+            ),
+            "adapters_and_heads_frozen": sum(
+                p.numel() for p in non_backbone if not p.requires_grad
+            ),
+        }
+
+    def freeze_early_layers(self) -> None:
+        """Compatibility wrapper for controlled layer4-only fine-tuning."""
+        self.configure_backbone_trainability(
+            freeze_pretrained_backbone=True,
+            unfreeze_layer4=True,
+            unfreeze_earlier_layers=False,
+        )
     
     def unfreeze_all(self) -> None:
         """Unfreeze all parameters."""

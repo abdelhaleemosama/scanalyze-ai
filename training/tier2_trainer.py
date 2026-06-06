@@ -9,7 +9,13 @@ import numpy as np
 
 from .trainer import Trainer
 from .losses import HybridFindingLoss, CombinedLoss
-from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner, ReportGenerator
+from models import (
+    FeatureExtractor,
+    FindingClassifier,
+    DiagnosisReasoner,
+    ReportGenerator,
+    resolve_pretrained_manifest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -184,6 +190,8 @@ class Tier2Trainer(Trainer):
             'optimizer_state_dict': self.optimizer.state_dict(),
             'best_val_loss': self.best_val_loss,
             'history': self.history,
+            'pretrained_initialization': self.feature_extractor.get_pretrained_initialization_report(),
+            'parameter_trainability': self.feature_extractor.parameter_trainability_report(),
             'model_input_mode': 'multi_series',
             'max_series_count': int(getattr(getattr(self.config, 'data', None), 'max_series_count', 4)),
         }
@@ -211,6 +219,9 @@ class Tier2Trainer(Trainer):
         checkpoint = torch.load(path, map_location=self.device)
         
         self.feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+        self.feature_extractor.set_pretrained_initialization_report(
+            checkpoint.get('pretrained_initialization')
+        )
         self.finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         self.diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
         
@@ -234,6 +245,9 @@ class Tier2Trainer(Trainer):
         checkpoint = torch.load(path, map_location=self.device)
         
         self.feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+        self.feature_extractor.set_pretrained_initialization_report(
+            checkpoint.get('pretrained_initialization')
+        )
         self.finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         self.diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
         
@@ -256,10 +270,21 @@ def create_tier2_trainer(
     Returns:
         Configured Tier2Trainer
     """
+    initialization_mode = (
+        "random_init_for_ablation"
+        if tier1_checkpoint
+        else config.model.initialization_mode
+    )
+    manifest = resolve_pretrained_manifest(
+        initialization_mode,
+        None if tier1_checkpoint else config.model.pretrained_manifest_path,
+    )
+
     # Create models
     feature_extractor = FeatureExtractor(
         backbone=config.model.backbone,
-        pretrained=True,
+        initialization_mode=initialization_mode,
+        pretrained_manifest=manifest,
         cnn_output_dim=config.model.cnn_feature_dim * 2,
         radiomics_input_dim=config.data.radiomics_features_dim,
         radiomics_hidden_dim=config.model.radiomics_hidden_dim,
@@ -298,16 +323,29 @@ def create_tier2_trainer(
     if tier1_checkpoint:
         checkpoint = torch.load(tier1_checkpoint, map_location=device, weights_only=False)
         feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
+        feature_extractor.set_pretrained_initialization_report(
+            checkpoint.get('pretrained_initialization')
+        )
         finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
         logger.info(f"Loaded Tier 1 checkpoint from {tier1_checkpoint}")
     
-    # Freeze early layers for fine-tuning
-    feature_extractor.freeze_early_layers()
+    feature_extractor.configure_backbone_trainability(
+        freeze_pretrained_backbone=config.model.freeze_pretrained_backbone,
+        unfreeze_layer4=config.model.unfreeze_layer4,
+        unfreeze_earlier_layers=config.model.unfreeze_earlier_layers,
+    )
     
     # Create optimizer with different learning rates
     optimizer = torch.optim.AdamW([
-        {'params': feature_extractor.parameters(), 'lr': config.tier2.learning_rate},
+        {
+            'params': [p for p in feature_extractor.backbone_parameters() if p.requires_grad],
+            'lr': config.tier2.learning_rate * config.model.backbone_learning_rate_multiplier,
+        },
+        {
+            'params': [p for p in feature_extractor.non_backbone_parameters() if p.requires_grad],
+            'lr': config.tier2.learning_rate,
+        },
         {'params': finding_classifier.parameters(), 'lr': config.tier2.learning_rate},
         {'params': diagnosis_reasoner.parameters(), 'lr': config.tier2.learning_rate},
         {'params': report_generator.parameters(), 'lr': config.tier2.report_generator_lr},
