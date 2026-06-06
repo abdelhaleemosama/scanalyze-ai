@@ -26,8 +26,13 @@ class DataConfig:
     # Spacing
     target_spacing: List[float] = field(default_factory=lambda: [1.5, 1.0, 1.0])
     
-    # Radiomics
+    # Legacy NPZ radiomics vector only
     radiomics_features_dim: int = 1500
+
+    # Named radiomics
+    radiomics_normalization_path: Optional[str] = None
+    radiomics_feature_buckets: int = 8192
+    radiomics_anatomy_buckets: int = 512
 
     # Legacy NPZ-only cap; never used by patch case packages.
     max_series_count: int = 4
@@ -60,6 +65,7 @@ class ModelConfig:
     # Fusion
     radiomics_hidden_dim: int = 512
     radiomics_output_dim: int = 256
+    radiomics_ablation_mode: str = "image_plus_radiomics"
     fused_feature_dim: int = 512
     
     # Finding Classifier

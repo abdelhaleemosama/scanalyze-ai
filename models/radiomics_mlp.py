@@ -101,3 +101,63 @@ class RadiomicsMLP(nn.Module):
         # Normalize input to handle extreme radiomics values
         x = self.input_norm(x)
         return self.mlp(x)
+
+
+class NamedRadiomicsEncoder(nn.Module):
+    """Order-invariant encoder for semantic radiomics evidence tokens."""
+
+    def __init__(
+        self,
+        output_dim: int = 256,
+        token_dim: int = 128,
+        feature_buckets: int = 8192,
+        anatomy_buckets: int = 512,
+        quality_count: int = 6,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.feature_embedding = nn.Embedding(feature_buckets, token_dim, padding_idx=0)
+        self.anatomy_embedding = nn.Embedding(anatomy_buckets, token_dim, padding_idx=0)
+        self.availability_embedding = nn.Embedding(2, token_dim)
+        self.quality_embedding = nn.Embedding(quality_count, token_dim)
+        self.value_projection = nn.Linear(1, token_dim)
+        self.token_encoder = nn.Sequential(
+            nn.LayerNorm(token_dim),
+            nn.GELU(),
+            nn.Dropout(dropout),
+            nn.Linear(token_dim, output_dim),
+            nn.GELU(),
+        )
+        self.attention = nn.Linear(output_dim, 1)
+        self.output_dim = output_dim
+
+    def forward(
+        self,
+        feature_ids: torch.Tensor,
+        anatomy_ids: torch.Tensor,
+        values: torch.Tensor,
+        availability: torch.Tensor,
+        quality: torch.Tensor,
+        mask: torch.Tensor,
+    ):
+        tokens = (
+            self.feature_embedding(feature_ids)
+            + self.anatomy_embedding(anatomy_ids)
+            + self.availability_embedding(availability)
+            + self.quality_embedding(quality)
+            + self.value_projection(values.unsqueeze(-1))
+        )
+        encoded = self.token_encoder(tokens)
+        valid = mask.bool()
+        scores = self.attention(encoded).squeeze(-1).masked_fill(~valid, -1e9)
+        empty = ~valid.any(dim=1)
+        if empty.any():
+            scores = torch.where(empty.unsqueeze(-1), torch.zeros_like(scores), scores)
+        weights = torch.softmax(scores, dim=1) * valid.float()
+        weights = weights / weights.sum(dim=1, keepdim=True).clamp_min(1e-8)
+        representation = torch.sum(encoded * weights.unsqueeze(-1), dim=1)
+        available_fraction = (
+            (availability.eq(1) & valid).sum(dim=1).float()
+            / valid.sum(dim=1).clamp_min(1).float()
+        )
+        return representation, available_fraction, weights

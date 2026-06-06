@@ -9,6 +9,10 @@ import logging
 
 from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner, ReportGenerator
 from preprocessing import Preprocessor
+from preprocessing.radiomics_schema import (
+    resolve_radiomics_normalization_path,
+    validate_radiomics_model_contract,
+)
 from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
 from knowledge_graph.data_registry import DataRegistry
 
@@ -39,6 +43,9 @@ class Predictor:
         registry: Optional[DataRegistry] = None,
         device: str = 'cuda',
         finding_threshold: float = 0.5,
+        radiomics_normalization_path: Optional[str] = None,
+        radiomics_feature_buckets: int = 8192,
+        radiomics_anatomy_buckets: int = 512,
     ):
         """
         Initialize predictor.
@@ -56,6 +63,9 @@ class Predictor:
         """
         self.device = device
         self.finding_threshold = finding_threshold
+        self.radiomics_normalization_path = radiomics_normalization_path
+        self.radiomics_feature_buckets = radiomics_feature_buckets
+        self.radiomics_anatomy_buckets = radiomics_anatomy_buckets
         
         # Models
         self.feature_extractor = feature_extractor.to(device).eval()
@@ -83,11 +93,17 @@ class Predictor:
         self,
         lung_window: torch.Tensor,
         mediastinum_window: torch.Tensor,
-        radiomics: torch.Tensor,
+        radiomics: Optional[torch.Tensor] = None,
         series_mask: Optional[torch.Tensor] = None,
         patch_series_index: Optional[torch.Tensor] = None,
         patch_mask: Optional[torch.Tensor] = None,
         patch_references: Optional[List] = None,
+        radiomics_feature_ids: Optional[torch.Tensor] = None,
+        radiomics_anatomy_ids: Optional[torch.Tensor] = None,
+        radiomics_values: Optional[torch.Tensor] = None,
+        radiomics_availability: Optional[torch.Tensor] = None,
+        radiomics_quality: Optional[torch.Tensor] = None,
+        radiomics_mask: Optional[torch.Tensor] = None,
         generate_report: bool = True,
         num_beams: int = 5,
         max_report_length: int = 512,
@@ -110,13 +126,26 @@ class Predictor:
         # Move to device
         lung_window = lung_window.to(self.device)
         mediastinum_window = mediastinum_window.to(self.device)
-        radiomics = radiomics.to(self.device)
+        if radiomics is not None:
+            radiomics = radiomics.to(self.device)
         if series_mask is not None:
             series_mask = series_mask.to(self.device)
         if patch_series_index is not None:
             patch_series_index = patch_series_index.to(self.device)
         if patch_mask is not None:
             patch_mask = patch_mask.to(self.device)
+        named_tensors = [
+            radiomics_feature_ids,
+            radiomics_anatomy_ids,
+            radiomics_values,
+            radiomics_availability,
+            radiomics_quality,
+            radiomics_mask,
+        ]
+        named_tensors = [
+            tensor.to(self.device) if tensor is not None else None
+            for tensor in named_tensors
+        ]
 
         # Feature extraction
         features = self.feature_extractor(
@@ -126,6 +155,12 @@ class Predictor:
             series_mask,
             patch_series_index=patch_series_index,
             patch_mask=patch_mask,
+            radiomics_feature_ids=named_tensors[0],
+            radiomics_anatomy_ids=named_tensors[1],
+            radiomics_values=named_tensors[2],
+            radiomics_availability=named_tensors[3],
+            radiomics_quality=named_tensors[4],
+            radiomics_mask=named_tensors[5],
         )
         
         # Finding classification
@@ -253,17 +288,40 @@ class Predictor:
         """Run inference from a completed full-coverage case package."""
         from preprocessing.case_package import PatchCasePackageReader
 
-        model_input = PatchCasePackageReader(Path(package_dir)).read_all_model_inputs()
+        model_input = PatchCasePackageReader(
+            Path(package_dir),
+            normalization_artifact_path=self.radiomics_normalization_path,
+            feature_buckets=self.radiomics_feature_buckets,
+            anatomy_buckets=self.radiomics_anatomy_buckets,
+        ).read_all_model_inputs()
         return self.predict(
             torch.from_numpy(model_input["lung_window"]).unsqueeze(0),
             torch.from_numpy(model_input["mediastinum_window"]).unsqueeze(0),
-            torch.from_numpy(model_input["radiomics"]).unsqueeze(0),
+            None,
             series_mask=torch.from_numpy(model_input["series_mask"]).unsqueeze(0),
             patch_series_index=torch.from_numpy(
                 model_input["patch_series_index"]
             ).unsqueeze(0),
             patch_mask=torch.from_numpy(model_input["patch_mask"]).unsqueeze(0),
             patch_references=model_input["patch_references"],
+            radiomics_feature_ids=torch.from_numpy(
+                model_input["radiomics_feature_ids"]
+            ).unsqueeze(0),
+            radiomics_anatomy_ids=torch.from_numpy(
+                model_input["radiomics_anatomy_ids"]
+            ).unsqueeze(0),
+            radiomics_values=torch.from_numpy(
+                model_input["radiomics_values"]
+            ).unsqueeze(0),
+            radiomics_availability=torch.from_numpy(
+                model_input["radiomics_availability"]
+            ).unsqueeze(0),
+            radiomics_quality=torch.from_numpy(
+                model_input["radiomics_quality"]
+            ).unsqueeze(0),
+            radiomics_mask=torch.from_numpy(
+                model_input["radiomics_mask"]
+            ).unsqueeze(0),
             generate_report=generate_report,
         )
     
@@ -315,6 +373,18 @@ def load_model_for_inference(
     """
     # Load checkpoint first to get registry if available
     checkpoint = torch.load(checkpoint_path, map_location=device)
+    config.data.radiomics_normalization_path = resolve_radiomics_normalization_path(
+        checkpoint.get("radiomics_contract"),
+        config.data.radiomics_normalization_path,
+    )
+    validate_radiomics_model_contract(
+        checkpoint.get("radiomics_contract"),
+        checkpoint.get("model_input_mode", "legacy_npz"),
+        config.data.radiomics_normalization_path,
+        config.data.radiomics_feature_buckets,
+        config.data.radiomics_anatomy_buckets,
+        config.model.radiomics_ablation_mode,
+    )
     
     # Restore DataRegistry if saved in checkpoint
     registry = None
@@ -340,6 +410,9 @@ def load_model_for_inference(
         fused_dim=config.model.fused_feature_dim,
         dropout=0.0,  # No dropout for inference
         patch_processing_group_size=config.model.patch_processing_group_size,
+        radiomics_feature_buckets=config.data.radiomics_feature_buckets,
+        radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
+        radiomics_ablation_mode=config.model.radiomics_ablation_mode,
     )
     feature_state = checkpoint.get('feature_extractor_state_dict', {})
     checkpoint_has_multiseries = (
@@ -475,4 +548,7 @@ def load_model_for_inference(
         tokenizer=tokenizer,
         registry=registry,
         device=device,
+        radiomics_normalization_path=config.data.radiomics_normalization_path,
+        radiomics_feature_buckets=config.data.radiomics_feature_buckets,
+        radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
     )

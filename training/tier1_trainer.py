@@ -5,6 +5,10 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 from typing import Dict, Optional, List
 import logging
+from preprocessing.radiomics_schema import (
+    build_radiomics_model_contract,
+    validate_radiomics_model_contract,
+)
 import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 
@@ -76,10 +80,16 @@ class Tier1Trainer(Trainer):
         features = self.feature_extractor(
             batch['lung_window'],
             batch['mediastinum_window'],
-            batch['radiomics'],
+            batch.get('radiomics'),
             batch.get('series_mask'),
             patch_series_index=batch.get('patch_series_index'),
             patch_mask=batch.get('patch_mask'),
+            radiomics_feature_ids=batch.get('radiomics_feature_ids'),
+            radiomics_anatomy_ids=batch.get('radiomics_anatomy_ids'),
+            radiomics_values=batch.get('radiomics_values'),
+            radiomics_availability=batch.get('radiomics_availability'),
+            radiomics_quality=batch.get('radiomics_quality'),
+            radiomics_mask=batch.get('radiomics_mask'),
         )
         
         finding_logits = self.finding_classifier(features)
@@ -117,10 +127,16 @@ class Tier1Trainer(Trainer):
         features = self.feature_extractor(
             batch['lung_window'],
             batch['mediastinum_window'],
-            batch['radiomics'],
+            batch.get('radiomics'),
             batch.get('series_mask'),
             patch_series_index=batch.get('patch_series_index'),
             patch_mask=batch.get('patch_mask'),
+            radiomics_feature_ids=batch.get('radiomics_feature_ids'),
+            radiomics_anatomy_ids=batch.get('radiomics_anatomy_ids'),
+            radiomics_values=batch.get('radiomics_values'),
+            radiomics_availability=batch.get('radiomics_availability'),
+            radiomics_quality=batch.get('radiomics_quality'),
+            radiomics_mask=batch.get('radiomics_mask'),
         )
         
         finding_logits = self.finding_classifier(features)
@@ -174,6 +190,12 @@ class Tier1Trainer(Trainer):
             'model_input_mode': getattr(self.config.data, 'input_mode', 'legacy_npz'),
             'patch_shape': list(getattr(self.config.data, 'patch_shape', [])),
             'patch_overlap': list(getattr(self.config.data, 'patch_overlap', [])),
+            'radiomics_contract': build_radiomics_model_contract(
+                self.config.data.radiomics_normalization_path,
+                self.config.data.radiomics_feature_buckets,
+                self.config.data.radiomics_anatomy_buckets,
+                self.config.model.radiomics_ablation_mode,
+            ),
         }
         
         if self.scheduler:
@@ -193,6 +215,14 @@ class Tier1Trainer(Trainer):
     def load_checkpoint(self, path: str, load_optimizer: bool = True):
         """Load checkpoint."""
         checkpoint = torch.load(path, map_location=self.device)
+        validate_radiomics_model_contract(
+            checkpoint.get('radiomics_contract'),
+            checkpoint.get('model_input_mode', 'legacy_npz'),
+            self.config.data.radiomics_normalization_path,
+            self.config.data.radiomics_feature_buckets,
+            self.config.data.radiomics_anatomy_buckets,
+            self.config.model.radiomics_ablation_mode,
+        )
         
         self.feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
         self.feature_extractor.set_pretrained_initialization_report(
@@ -242,6 +272,9 @@ def create_tier1_trainer(config, device: str = 'cuda') -> Tier1Trainer:
         fused_dim=config.model.fused_feature_dim,
         dropout=config.model.finding_dropout,
         patch_processing_group_size=config.model.patch_processing_group_size,
+        radiomics_feature_buckets=config.data.radiomics_feature_buckets,
+        radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
+        radiomics_ablation_mode=config.model.radiomics_ablation_mode,
     ).to(device)
     feature_extractor.configure_backbone_trainability(
         freeze_pretrained_backbone=config.model.freeze_pretrained_backbone,

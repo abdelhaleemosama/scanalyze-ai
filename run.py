@@ -231,6 +231,17 @@ def run_preprocessing(args, config, logger):
     workers_requested = max(1, int(getattr(args, "num_workers", 1) or 1))
     is_batch_preprocessing = len(patient_dirs) > 1
     workers_to_use = workers_requested if is_batch_preprocessing else 1
+    strict_radiomics_uses_totalseg = (
+        config.data.input_mode == "patch_case_package"
+        and preprocessor.radiomics_extractor is not None
+        and preprocessor.radiomics_extractor.level == 1
+    )
+    if strict_radiomics_uses_totalseg and workers_to_use > 1:
+        logger.info(
+            "Strict named-radiomics extraction uses serialized preprocessing "
+            "to avoid concurrent TotalSegmentator runs"
+        )
+        workers_to_use = 1
     if not is_batch_preprocessing and workers_requested > 1:
         logger.info(
             f"Single-case preprocessing detected; forcing workers=1 (requested={workers_requested})"
@@ -399,6 +410,55 @@ def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
 
 # ── Tier 1 training ────────────────────────────────────────────────────────────
 
+def _ensure_training_radiomics_normalization(
+    config,
+    train_dataset,
+    sample_path_key: str,
+    default_root: Path,
+    logger,
+) -> None:
+    """Fit or validate named-radiomics normalization against the train split."""
+    if config.data.input_mode != "patch_case_package":
+        return
+
+    from preprocessing import (
+        RadiomicsNormalizationArtifact,
+        fit_normalization_from_packages,
+    )
+
+    package_dirs = [Path(sample[sample_path_key]) for sample in train_dataset.samples]
+    expected_ids = tuple(sorted(path.name for path in package_dirs))
+    configured_path = config.data.radiomics_normalization_path
+    artifact_path = (
+        Path(configured_path)
+        if configured_path
+        else Path(default_root) / "artifacts" / "radiomics_normalization.json"
+    )
+    artifact_path.parent.mkdir(parents=True, exist_ok=True)
+
+    if artifact_path.exists():
+        artifact = RadiomicsNormalizationArtifact.load(artifact_path)
+        if tuple(artifact.source_package_ids) != expected_ids:
+            raise ValueError(
+                "Radiomics normalization artifact was fit on a different train split"
+            )
+        logger.info(f"Using radiomics normalization artifact: {artifact_path}")
+    else:
+        fit_normalization_from_packages(
+            package_dirs,
+            artifact_path,
+            split_name="train",
+        )
+        logger.info(
+            "Fit radiomics normalization on %d training packages: %s",
+            len(package_dirs),
+            artifact_path,
+        )
+
+    config.data.radiomics_normalization_path = str(artifact_path)
+    train_dataset.radiomics_normalization_path = str(artifact_path)
+
+
 def run_tier1_training(args, config, logger):
     from data import Tier1Dataset, case_package_collate
     from data.augmentation import get_train_transforms, get_val_transforms
@@ -451,10 +511,23 @@ def run_tier1_training(args, config, logger):
         registry=registry,
         reports_dir=str(reports_dir) if reports_dir else None,
         expected_input_mode=config.data.input_mode,
+        radiomics_normalization_path=config.data.radiomics_normalization_path,
+        radiomics_feature_buckets=config.data.radiomics_feature_buckets,
+        radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
     )
 
     train_dataset = Tier1Dataset(
         data_dir=str(data_dir), split="train", transform=train_transform, **dataset_kwargs
+    )
+    _ensure_training_radiomics_normalization(
+        config,
+        train_dataset,
+        "path",
+        Path(args.output_dir),
+        logger,
+    )
+    dataset_kwargs["radiomics_normalization_path"] = (
+        config.data.radiomics_normalization_path
     )
     val_dataset = Tier1Dataset(
         data_dir=str(data_dir), split="val", transform=val_transform, **dataset_kwargs
@@ -576,6 +649,16 @@ def run_tier2_training(args, config, logger):
         max_report_length=config.model.max_report_length,
         registry=registry,
         expected_input_mode=config.data.input_mode,
+        radiomics_normalization_path=config.data.radiomics_normalization_path,
+        radiomics_feature_buckets=config.data.radiomics_feature_buckets,
+        radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
+    )
+    _ensure_training_radiomics_normalization(
+        config,
+        train_dataset,
+        "npz_path",
+        Path(args.output_dir),
+        logger,
     )
     val_dataset = Tier2Dataset(
         data_dir=str(data_dir), 
@@ -585,6 +668,9 @@ def run_tier2_training(args, config, logger):
         max_report_length=config.model.max_report_length,
         registry=registry,
         expected_input_mode=config.data.input_mode,
+        radiomics_normalization_path=config.data.radiomics_normalization_path,
+        radiomics_feature_buckets=config.data.radiomics_feature_buckets,
+        radiomics_anatomy_buckets=config.data.radiomics_anatomy_buckets,
     )
     logger.info(f"Train: {len(train_dataset)} samples, Val: {len(val_dataset)} samples")
 

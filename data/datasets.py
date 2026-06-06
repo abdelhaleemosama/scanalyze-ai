@@ -102,10 +102,21 @@ def _enforce_input_mode(
         )
 
 
-def _load_model_input(path: str, max_series_count: int) -> Dict:
+def _load_model_input(
+    path: str,
+    max_series_count: int,
+    radiomics_normalization_path: Optional[str] = None,
+    radiomics_feature_buckets: int = 8192,
+    radiomics_anatomy_buckets: int = 512,
+) -> Dict:
     input_path = Path(path)
     if input_path.is_dir():
-        return PatchCasePackageReader(input_path).read_all_model_inputs()
+        return PatchCasePackageReader(
+            input_path,
+            normalization_artifact_path=radiomics_normalization_path,
+            feature_buckets=radiomics_feature_buckets,
+            anatomy_buckets=radiomics_anatomy_buckets,
+        ).read_all_model_inputs()
     data = np.load(input_path)
     lung, mediastinum, radiomics, series_mask = _load_patient_series_arrays(
         data,
@@ -179,6 +190,9 @@ class Tier1Dataset(Dataset):
         reports_dir: Optional[str] = None,
         max_series_count: int = DEFAULT_MAX_SERIES_COUNT,
         expected_input_mode: Optional[str] = None,
+        radiomics_normalization_path: Optional[str] = None,
+        radiomics_feature_buckets: int = 8192,
+        radiomics_anatomy_buckets: int = 512,
     ):
         """
         Initialize Tier 1 dataset.
@@ -200,6 +214,9 @@ class Tier1Dataset(Dataset):
         self.reports_dir = Path(reports_dir) if reports_dir else None
         self.max_series_count = max_series_count
         self.expected_input_mode = expected_input_mode
+        self.radiomics_normalization_path = radiomics_normalization_path
+        self.radiomics_feature_buckets = radiomics_feature_buckets
+        self.radiomics_anatomy_buckets = radiomics_anatomy_buckets
         
         if registry is None:
             raise ValueError("Tier1Dataset requires a DataRegistry for stable finding IDs")
@@ -323,10 +340,16 @@ class Tier1Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        model_input = _load_model_input(sample["path"], self.max_series_count)
+        model_input = _load_model_input(
+            sample["path"],
+            self.max_series_count,
+            self.radiomics_normalization_path,
+            self.radiomics_feature_buckets,
+            self.radiomics_anatomy_buckets,
+        )
         lung_window = model_input["lung_window"]
         mediastinum_window = model_input["mediastinum_window"]
-        radiomics = model_input["radiomics"]
+        radiomics = model_input.get("radiomics")
         series_mask = model_input["series_mask"]
 
         lung_window, mediastinum_window = _apply_series_transform(
@@ -350,7 +373,6 @@ class Tier1Dataset(Dataset):
         result = {
             'lung_window': torch.from_numpy(lung_window),  # (S, D, H, W)
             'mediastinum_window': torch.from_numpy(mediastinum_window),
-            'radiomics': torch.from_numpy(radiomics),  # (S, R)
             'series_mask': torch.from_numpy(series_mask),
             'finding_labels': torch.from_numpy(finding_labels),
             'finding_weights': torch.from_numpy(finding_loss_mask),
@@ -360,6 +382,8 @@ class Tier1Dataset(Dataset):
             'has_hard_labels': torch.tensor(True),
             'case_id': sample['case_id'],
         }
+        if radiomics is not None:
+            result["radiomics"] = torch.from_numpy(radiomics)
         if "patch_mask" in model_input:
             result.update({
                 "patch_mask": torch.from_numpy(model_input["patch_mask"]),
@@ -368,6 +392,19 @@ class Tier1Dataset(Dataset):
                 ),
                 "patch_references": model_input["patch_references"],
                 "case_manifest": model_input["case_manifest"],
+                "radiomics_records": model_input["radiomics_records"],
+                "radiomics_audit": model_input["radiomics_audit"],
+                **{
+                    key: torch.from_numpy(model_input[key])
+                    for key in (
+                        "radiomics_feature_ids",
+                        "radiomics_anatomy_ids",
+                        "radiomics_values",
+                        "radiomics_availability",
+                        "radiomics_quality",
+                        "radiomics_mask",
+                    )
+                },
             })
         return result
 
@@ -401,6 +438,9 @@ class Tier2Dataset(Dataset):
         seed: int = 42,
         max_series_count: int = DEFAULT_MAX_SERIES_COUNT,
         expected_input_mode: Optional[str] = None,
+        radiomics_normalization_path: Optional[str] = None,
+        radiomics_feature_buckets: int = 8192,
+        radiomics_anatomy_buckets: int = 512,
     ):
         """
         Initialize Tier 2 dataset.
@@ -423,6 +463,9 @@ class Tier2Dataset(Dataset):
         self.registry = registry
         self.max_series_count = max_series_count
         self.expected_input_mode = expected_input_mode
+        self.radiomics_normalization_path = radiomics_normalization_path
+        self.radiomics_feature_buckets = radiomics_feature_buckets
+        self.radiomics_anatomy_buckets = radiomics_anatomy_buckets
 
         self.preprocessed_dir = self.data_dir / "preprocessed"
         self.reports_dir = self.data_dir / "reports"
@@ -499,10 +542,16 @@ class Tier2Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        model_input = _load_model_input(sample["npz_path"], self.max_series_count)
+        model_input = _load_model_input(
+            sample["npz_path"],
+            self.max_series_count,
+            self.radiomics_normalization_path,
+            self.radiomics_feature_buckets,
+            self.radiomics_anatomy_buckets,
+        )
         lung_window = model_input["lung_window"]
         mediastinum_window = model_input["mediastinum_window"]
-        radiomics = model_input["radiomics"]
+        radiomics = model_input.get("radiomics")
         series_mask = model_input["series_mask"]
 
         lung_window, mediastinum_window = _apply_series_transform(
@@ -552,7 +601,6 @@ class Tier2Dataset(Dataset):
         result = {
             'lung_window': torch.from_numpy(lung_window),
             'mediastinum_window': torch.from_numpy(mediastinum_window),
-            'radiomics': torch.from_numpy(radiomics),
             'series_mask': torch.from_numpy(series_mask),
             'finding_labels': torch.from_numpy(finding_labels),
             'finding_weights': torch.from_numpy(finding_loss_mask),
@@ -564,6 +612,8 @@ class Tier2Dataset(Dataset):
             'report_mask': torch.from_numpy(report_mask),
             'case_id': sample['case_id'],
         }
+        if radiomics is not None:
+            result["radiomics"] = torch.from_numpy(radiomics)
         if "patch_mask" in model_input:
             result.update({
                 "patch_mask": torch.from_numpy(model_input["patch_mask"]),
@@ -572,6 +622,19 @@ class Tier2Dataset(Dataset):
                 ),
                 "patch_references": model_input["patch_references"],
                 "case_manifest": model_input["case_manifest"],
+                "radiomics_records": model_input["radiomics_records"],
+                "radiomics_audit": model_input["radiomics_audit"],
+                **{
+                    key: torch.from_numpy(model_input[key])
+                    for key in (
+                        "radiomics_feature_ids",
+                        "radiomics_anatomy_ids",
+                        "radiomics_values",
+                        "radiomics_availability",
+                        "radiomics_quality",
+                        "radiomics_mask",
+                    )
+                },
             })
         return result
 
@@ -639,24 +702,39 @@ def case_package_collate(batch: List[Dict]) -> Dict:
     max_patches = max(item["patch_mask"].shape[0] for item in batch)
     max_series = max(item["series_mask"].shape[0] for item in batch)
     patch_shape = batch[0]["lung_window"].shape[1:]
-    radiomics_dim = batch[0]["radiomics"].shape[-1]
+    max_tokens = max(item["radiomics_mask"].shape[-1] for item in batch)
     output = {
         "lung_window": torch.zeros((batch_size, max_patches, *patch_shape), dtype=torch.float32),
         "mediastinum_window": torch.zeros((batch_size, max_patches, *patch_shape), dtype=torch.float32),
-        "radiomics": torch.zeros((batch_size, max_patches, radiomics_dim), dtype=torch.float32),
         "patch_mask": torch.zeros((batch_size, max_patches), dtype=torch.float32),
         "patch_series_index": torch.full((batch_size, max_patches), -1, dtype=torch.long),
         "series_mask": torch.zeros((batch_size, max_series), dtype=torch.float32),
         "patch_references": [item["patch_references"] for item in batch],
         "case_manifest": [item["case_manifest"] for item in batch],
+        "radiomics_records": [item["radiomics_records"] for item in batch],
+        "radiomics_audit": [item["radiomics_audit"] for item in batch],
     }
+    named_fields = {
+        "radiomics_feature_ids": torch.long,
+        "radiomics_anatomy_ids": torch.long,
+        "radiomics_values": torch.float32,
+        "radiomics_availability": torch.long,
+        "radiomics_quality": torch.long,
+        "radiomics_mask": torch.float32,
+    }
+    for key, dtype in named_fields.items():
+        output[key] = torch.zeros(
+            (batch_size, max_patches, max_tokens), dtype=dtype
+        )
     variable_keys = set(output)
     for batch_index, item in enumerate(batch):
         patch_count = item["patch_mask"].shape[0]
         series_count = item["series_mask"].shape[0]
         output["lung_window"][batch_index, :patch_count] = item["lung_window"]
         output["mediastinum_window"][batch_index, :patch_count] = item["mediastinum_window"]
-        output["radiomics"][batch_index, :patch_count] = item["radiomics"]
+        token_count = item["radiomics_mask"].shape[-1]
+        for key in named_fields:
+            output[key][batch_index, :patch_count, :token_count] = item[key]
         output["patch_mask"][batch_index, :patch_count] = item["patch_mask"]
         output["patch_series_index"][batch_index, :patch_count] = item["patch_series_index"]
         output["series_mask"][batch_index, :series_count] = item["series_mask"]
@@ -700,6 +778,9 @@ def create_data_loaders(
             'reports_dir': config.tier1_reports_dir,
             'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
             'expected_input_mode': getattr(config.data, 'input_mode', None),
+            'radiomics_normalization_path': config.data.radiomics_normalization_path,
+            'radiomics_feature_buckets': config.data.radiomics_feature_buckets,
+            'radiomics_anatomy_buckets': config.data.radiomics_anatomy_buckets,
         }
         batch_size = config.tier1.batch_size
     else:
@@ -711,6 +792,9 @@ def create_data_loaders(
             'registry': registry,
             'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
             'expected_input_mode': getattr(config.data, 'input_mode', None),
+            'radiomics_normalization_path': config.data.radiomics_normalization_path,
+            'radiomics_feature_buckets': config.data.radiomics_feature_buckets,
+            'radiomics_anatomy_buckets': config.data.radiomics_anatomy_buckets,
         }
         batch_size = config.tier2.batch_size
     

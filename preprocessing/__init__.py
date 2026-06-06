@@ -7,6 +7,17 @@ from .radiomics_extractor import RadiomicsExtractor
 from .preprocessor import Preprocessor, preprocess_case, preprocess_dataset
 from .case_package import PatchCasePackageReader, is_case_package, write_case_package
 from .patch_planner import PatchPlanConfig, coverage_audit, plan_full_coverage_patches
+from .radiomics_schema import (
+    RadiomicsNormalizationArtifact,
+    RadiomicsRecord,
+    build_radiomics_model_contract,
+    fit_normalization_from_packages,
+    normalization_artifact_contract,
+    radiomics_audit,
+    radiomics_records_contract,
+    resolve_radiomics_normalization_path,
+    validate_radiomics_model_contract,
+)
 
 __all__ = [
     'DicomLoader',
@@ -25,4 +36,13 @@ __all__ = [
     'PatchPlanConfig',
     'coverage_audit',
     'plan_full_coverage_patches',
+    'RadiomicsNormalizationArtifact',
+    'RadiomicsRecord',
+    'build_radiomics_model_contract',
+    'fit_normalization_from_packages',
+    'normalization_artifact_contract',
+    'radiomics_audit',
+    'radiomics_records_contract',
+    'resolve_radiomics_normalization_path',
+    'validate_radiomics_model_contract',
 ]

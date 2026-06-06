@@ -11,7 +11,12 @@ import json
 from .dicom_loader import DicomLoader, load_dicom_series
 from .windowing import apply_lung_window, apply_mediastinum_window
 from .volume_processor import VolumeProcessor
-from .radiomics_extractor import RadiomicsExtractor, create_lung_mask
+from .radiomics_extractor import (
+    RadiomicsExtractor,
+    create_lung_mask,
+    named_extraction_config_hash,
+    unavailable_named_records,
+)
 from .case_package import write_case_package
 from .patch_planner import PatchPlanConfig
 
@@ -119,7 +124,7 @@ class Preprocessor:
             allow_fallback=False,
         )
         records = []
-        for item in loaded_series:
+        for series_index, item in enumerate(loaded_series):
             volume_hu = np.asarray(item["volume"], dtype=np.float32)
             series_metadata = dict(item.get("metadata", {}))
             original_spacing = tuple(series_metadata.get("spacing", (1.0, 1.0, 1.0)))
@@ -132,13 +137,35 @@ class Preprocessor:
                 volume_hu,
                 original_spacing,
             )
+            series_id_value = (
+                series_metadata.get("series_id")
+                or series_metadata.get("series_instance_uid")
+            )
+            if not series_id_value:
+                raise ValueError("Accepted diagnostic series lacks a stable series ID")
+            series_id = str(series_id_value)
+            radiomics_records = (
+                self.radiomics_extractor.extract_named(
+                    series_id=series_id,
+                    volume=normalized_hu,
+                    spacing=tuple(self.target_spacing),
+                    representative_acquisition=series_index == 0,
+                    geometry_valid=transform.get(
+                        "normalized_dhw_to_patient_affine"
+                    ) is not None,
+                )
+                if self.extract_radiomics and self.radiomics_extractor
+                else unavailable_named_records(
+                    series_id,
+                    "not_applicable",
+                    named_extraction_config_hash(spacing=tuple(self.target_spacing)),
+                )
+            )
             records.append({
-                "series_id": series_metadata.get("series_id"),
+                "series_id": series_id,
                 "lung_window": apply_lung_window(normalized_hu),
                 "mediastinum_window": apply_mediastinum_window(normalized_hu),
-                "legacy_radiomics": self._legacy_radiomics(
-                    volume_hu, original_spacing
-                ),
+                "radiomics_records": radiomics_records,
                 "target_spacing_dhw": self.target_spacing,
                 "transform": transform,
                 "source_slice_references": series_metadata.get(

@@ -15,6 +15,7 @@ from preprocessing.patch_planner import (
     plan_full_coverage_patches,
     read_padded_patch,
 )
+from preprocessing.radiomics_schema import RadiomicsRecord
 
 
 def test_patch_union_covers_every_edge_voxel():
@@ -68,7 +69,15 @@ def test_case_package_is_atomic_and_lazy(tmp_path):
             "series_id": "series-a",
             "lung_window": volume,
             "mediastinum_window": volume + 1,
-            "legacy_radiomics": np.zeros(3, dtype=np.float32),
+            "radiomics_records": [RadiomicsRecord(
+                series_id="series-a",
+                anatomy_id="totalsegmentator:lung_upper_lobe_left",
+                feature_id="pyradiomics:original_firstorder_Mean",
+                value=0.0,
+                availability="available",
+                quality_status="passed",
+                extraction_config_hash="0" * 64,
+            )],
             "target_spacing_dhw": (1.0, 1.0, 1.0),
             "transform": {},
             "source_slice_references": [
@@ -94,12 +103,19 @@ def test_variable_patch_and_series_counts_collate_without_discarding():
         return {
             "lung_window": torch.ones((patches, 2, 2, 2)),
             "mediastinum_window": torch.ones((patches, 2, 2, 2)),
-            "radiomics": torch.ones((patches, 3)),
+            "radiomics_feature_ids": torch.ones((patches, 2), dtype=torch.long),
+            "radiomics_anatomy_ids": torch.ones((patches, 2), dtype=torch.long),
+            "radiomics_values": torch.ones((patches, 2)),
+            "radiomics_availability": torch.ones((patches, 2), dtype=torch.long),
+            "radiomics_quality": torch.zeros((patches, 2), dtype=torch.long),
+            "radiomics_mask": torch.ones((patches, 2)),
             "patch_mask": torch.ones(patches),
             "patch_series_index": torch.arange(patches) % series,
             "series_mask": torch.ones(series),
             "patch_references": [{} for _ in range(patches)],
             "case_manifest": {},
+            "radiomics_records": [],
+            "radiomics_audit": {},
             "finding_labels": torch.zeros(2),
             "finding_weights": torch.ones(2),
             "diagnosis_label": torch.tensor(0),

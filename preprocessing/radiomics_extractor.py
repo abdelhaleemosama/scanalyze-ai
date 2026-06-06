@@ -1,11 +1,14 @@
 """
 Radiomics feature extraction using TotalSegmentator + pyradiomics.
 
-Pipeline:
+Legacy NPZ pipeline:
   1. TotalSegmentator segments the CT into per-organ masks (lung lobes, heart,
      aorta, trachea, esophagus, pulmonary artery, pleural effusion, spine)
   2. pyradiomics extracts ~107 features per organ mask
   3. All organ vectors are concatenated and padded/trimmed to FEATURE_DIM (1500)
+
+The full-coverage case-package path uses ``extract_named`` instead. That strict
+path preserves semantic feature/anatomy IDs and never uses fallback vectors.
 
 Fallback chain (each level activates when the previous is unavailable):
   Level 1 — TotalSegmentator + pyradiomics   (full quality, ~2 min/case on GPU)
@@ -21,10 +24,15 @@ Install:
 import logging
 import os
 import tempfile
+import hashlib
+import json
+from importlib import metadata as package_metadata
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 import numpy as np
+
+from .radiomics_schema import RadiomicsRecord
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +110,48 @@ _PYRAD_FEATURE_CLASSES = [
 # ── Pure numpy fallback constants ──────────────────────────────────────────────
 _N_BINS = 32
 _EPS    = 1e-10
+
+
+def _package_version(name: str) -> Optional[str]:
+    try:
+        return package_metadata.version(name)
+    except package_metadata.PackageNotFoundError:
+        return None
+
+
+def named_extraction_config(
+    spacing: Tuple[float, float, float] = (1.5, 1.0, 1.0),
+    fast_totalseg: bool = True,
+) -> Dict:
+    """Return the pinned semantic extraction contract."""
+    return {
+        "schema": "named_radiomics_v1",
+        "mask_source": "TotalSegmentator:total",
+        "totalsegmentator_fast": bool(fast_totalseg),
+        "target_spacing_dhw": [float(value) for value in spacing],
+        "representative_policy": "first_ranked_accepted_series",
+        "representative_crop_mm": 300.0,
+        "anatomies": CHEST_ORGANS,
+        "pyradiomics_settings": _PYRAD_SETTINGS,
+        "pyradiomics_feature_classes": _PYRAD_FEATURE_CLASSES,
+        "minimum_mask_voxels": 100,
+        "software_versions": {
+            "pyradiomics": _package_version("pyradiomics"),
+            "TotalSegmentator": _package_version("TotalSegmentator"),
+            "SimpleITK": _package_version("SimpleITK"),
+        },
+    }
+
+
+def named_extraction_config_hash(
+    spacing: Tuple[float, float, float] = (1.5, 1.0, 1.0),
+    fast_totalseg: bool = True,
+) -> str:
+    payload = json.dumps(
+        named_extraction_config(spacing, fast_totalseg),
+        sort_keys=True,
+    ).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -254,7 +304,6 @@ def _pyrad_extract_organ(
     """
     if not HAS_SITK:
         return np.array([], dtype=np.float32)
-
     try:
         img_sitk  = sitk.GetImageFromArray(volume_hu.astype(np.float32))
         mask_sitk = sitk.GetImageFromArray(mask.astype(np.uint8))
@@ -275,6 +324,66 @@ def _pyrad_extract_organ(
         logger.debug(f"pyradiomics organ extraction failed: {e}")
         return np.array([], dtype=np.float32)
 
+
+def _pyrad_extract_organ_named(
+    extractor,
+    series_id: str,
+    anatomy_id: str,
+    volume_hu: np.ndarray,
+    mask: np.ndarray,
+    spacing: Tuple[float, float, float],
+    config_hash: str,
+) -> List[RadiomicsRecord]:
+    """Extract finite measurements while preserving pyradiomics feature names."""
+    if not HAS_SITK:
+        return [RadiomicsRecord(
+            series_id=series_id,
+            anatomy_id=anatomy_id,
+            feature_id="__availability__",
+            value=None,
+            availability="unavailable",
+            quality_status="extraction_failed",
+            extraction_config_hash=config_hash,
+        )]
+    try:
+        image = sitk.GetImageFromArray(volume_hu.astype(np.float32))
+        mask_image = sitk.GetImageFromArray(mask.astype(np.uint8))
+        spacing_xyz = (float(spacing[2]), float(spacing[1]), float(spacing[0]))
+        image.SetSpacing(spacing_xyz)
+        mask_image.SetSpacing(spacing_xyz)
+        result = extractor.execute(image, mask_image, label=1)
+        records = []
+        for key, value in sorted(result.items()):
+            if key.startswith("diagnostics_"):
+                continue
+            try:
+                measurement = float(value)
+            except (TypeError, ValueError):
+                continue
+            if not np.isfinite(measurement):
+                continue
+            records.append(RadiomicsRecord(
+                series_id=series_id,
+                anatomy_id=anatomy_id,
+                feature_id=f"pyradiomics:{key}",
+                value=measurement,
+                availability="available",
+                quality_status="passed",
+                extraction_config_hash=config_hash,
+            ))
+        if records:
+            return records
+    except Exception as exc:
+        logger.warning("Named pyradiomics extraction failed for %s: %s", anatomy_id, exc)
+    return [RadiomicsRecord(
+        series_id=series_id,
+        anatomy_id=anatomy_id,
+        feature_id="__availability__",
+        value=None,
+        availability="unavailable",
+        quality_status="extraction_failed",
+        extraction_config_hash=config_hash,
+    )]
 
 def _extract_with_pyradiomics(
     volume_hu: np.ndarray,
@@ -467,6 +576,25 @@ def _pad_or_tile(features: np.ndarray, target: int) -> np.ndarray:
 # Public API
 # ══════════════════════════════════════════════════════════════════════════════
 
+def unavailable_named_records(
+    series_id: str,
+    quality_status: str,
+    config_hash: str,
+) -> List[RadiomicsRecord]:
+    return [
+        RadiomicsRecord(
+            series_id=series_id,
+            anatomy_id=f"totalsegmentator:{anatomy}",
+            feature_id="__availability__",
+            value=None,
+            availability="unavailable",
+            quality_status=quality_status,
+            extraction_config_hash=config_hash,
+        )
+        for anatomy in CHEST_ORGANS
+    ]
+
+
 class RadiomicsExtractor:
     """
     Multi-level radiomics extractor.
@@ -476,7 +604,8 @@ class RadiomicsExtractor:
       Level 2: HU-threshold masks + pyradiomics                  [good quality]
       Level 3: Pure numpy/scipy                                   [always works]
 
-    All levels produce a fixed FEATURE_DIM (1500) float32 vector.
+    ``extract`` is legacy-only and produces a fixed FEATURE_DIM vector.
+    ``extract_named`` is the strict semantic API used by case packages.
     The same instance is reused across cases — pyradiomics extractor
     is built once and cached.
     """
@@ -516,6 +645,85 @@ class RadiomicsExtractor:
     def level(self) -> int:
         """Active backend level (1=best, 3=fallback)."""
         return self._level
+
+    @property
+    def named_config_hash(self) -> str:
+        return named_extraction_config_hash(fast_totalseg=self.fast_totalseg)
+
+    def extract_named(
+        self,
+        series_id: str,
+        volume: np.ndarray,
+        spacing: Tuple[float, float, float],
+        representative_acquisition: bool,
+        geometry_valid: bool = True,
+    ) -> List[RadiomicsRecord]:
+        """Extract serious named radiomics without semantic fallback substitution."""
+        config_hash = named_extraction_config_hash(
+            spacing=spacing,
+            fast_totalseg=self.fast_totalseg,
+        )
+        if not representative_acquisition:
+            return unavailable_named_records(
+                series_id, "not_applicable", config_hash
+            )
+        if not geometry_valid:
+            return unavailable_named_records(
+                series_id, "invalid_geometry", config_hash
+            )
+        if not HAS_TOTALSEG:
+            return unavailable_named_records(
+                series_id, "mask_unavailable", config_hash
+            )
+        if self._pyrad is None or not HAS_SITK:
+            return unavailable_named_records(
+                series_id, "extraction_failed", config_hash
+            )
+
+        volume_crop, _ = _crop_to_chest(volume, spacing, target_mm=300.0)
+        masks = segment_with_totalsegmentator(
+            volume_crop, spacing, fast=self.fast_totalseg
+        )
+        if not masks:
+            return unavailable_named_records(
+                series_id, "mask_unavailable", config_hash
+            )
+
+        records = []
+        for anatomy in CHEST_ORGANS:
+            anatomy_id = f"totalsegmentator:{anatomy}"
+            mask = masks.get(anatomy)
+            if mask is None:
+                records.append(RadiomicsRecord(
+                    series_id=series_id,
+                    anatomy_id=anatomy_id,
+                    feature_id="__availability__",
+                    value=None,
+                    availability="unavailable",
+                    quality_status="mask_unavailable",
+                    extraction_config_hash=config_hash,
+                ))
+            elif int(mask.sum()) < 100:
+                records.append(RadiomicsRecord(
+                    series_id=series_id,
+                    anatomy_id=anatomy_id,
+                    feature_id="__availability__",
+                    value=None,
+                    availability="unavailable",
+                    quality_status="insufficient_voxels",
+                    extraction_config_hash=config_hash,
+                ))
+            else:
+                records.extend(_pyrad_extract_organ_named(
+                    self._pyrad,
+                    series_id,
+                    anatomy_id,
+                    volume_crop,
+                    mask,
+                    spacing,
+                    config_hash,
+                ))
+        return records
 
     def extract(
         self,
