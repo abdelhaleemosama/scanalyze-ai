@@ -4,16 +4,15 @@ Report format checker and converter for Tier 2 data.
 Converts raw .txt report files (containing JSON with 'findings' and 'opinion' fields)
 into the expected .json format used by Tier2Dataset and the NLP parser.
 
-Output schema includes both ML-training fields and structured-report fields:
-  - diagnosis:          normalized ML label (filled by NLP parser later)
-  - diagnosis_specific: full-specificity phrase (filled by NLP parser later)
-  - findings:           flat {finding: bool} dict (filled by NLP parser later)
-  - findings_detailed:  [{finding, location, severity, present}] (filled by NLP parser later)
+The approved findings and opinion text are preserved exactly. NLP-derived
+assertions are stored separately and can never overwrite the source report.
 """
 
 import json
 import logging
 from pathlib import Path
+
+from .report_schema import build_structured_report
 
 logger = logging.getLogger(__name__)
 
@@ -51,18 +50,12 @@ def check_and_convert_reports(reports_dir: str, output_dir: str = None) -> int:
         findings_text = raw.get("findings", "")
         opinion_text = raw.get("opinion", "")
 
-        converted_report = {
-            "patient_id":         raw.get("patient_id", ""),
-            "patient_name":       raw.get("patient_name", ""),
-            "findings_text":      findings_text,
-            "opinion_text":       opinion_text,
-            "full_report":        findings_text + "\n" + opinion_text,
-            # ML training fields — filled by NLP parser
-            "diagnosis":          "",
-            "diagnosis_specific": "",
-            "findings":           {},
-            "findings_detailed":  [],
-        }
+        converted_report = build_structured_report(
+            findings=findings_text,
+            opinion=opinion_text,
+            patient_id=raw.get("patient_id", ""),
+            patient_name=raw.get("patient_name", ""),
+        )
 
         dest_dir = out_path if out_path else txt_file.parent
         dest_file = dest_dir / (txt_file.stem + ".json")

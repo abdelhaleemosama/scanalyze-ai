@@ -1,11 +1,9 @@
 """
 NLP-based radiology report parser using RadBERT (StanfordAIMI/RadBERT).
 
-Produces two levels of output for each report:
-  - diagnosis:          normalized ML label (e.g. "pneumonia") — used by registry/training
-  - diagnosis_specific: full specificity phrase (e.g. "right_lower_lobe_pneumonia") — for report
-  - findings:           flat {finding: bool} dict — used by registry/training
-  - findings_detailed:  list of {finding, location, severity, present} — for structured report
+Produces four-state finding assertions from the approved findings section only.
+Opinion text remains available for diagnosis extraction, but can never create a
+Tier 1 finding target.
 
 Stage 2 validation ONLY applies true abbreviation/synonym aliases (e.g. "tb" → "tuberculosis").
 It does NOT collapse specific diagnoses to generic ones via substring matching.
@@ -14,11 +12,23 @@ It does NOT collapse specific diagnoses to generic ones via substring matching.
 Falls back to pure rule-based parsing if transformers is not installed.
 """
 
+import hashlib
 import logging
 import re
 from typing import Dict, List, Optional, Tuple, TYPE_CHECKING
 
 import numpy as np
+
+from .report_schema import (
+    ASSERTION_EXPLICITLY_ABSENT,
+    ASSERTION_NOT_MENTIONED,
+    ASSERTION_PRESENT,
+    ASSERTION_UNCERTAIN,
+    REPORT_SCHEMA_NAME,
+    REPORT_SCHEMA_VERSION,
+    approved_report_text,
+    stable_concept_id,
+)
 
 if TYPE_CHECKING:
     from knowledge_graph.data_registry import DataRegistry
@@ -45,6 +55,27 @@ NEGATION_WORDS = {
     "no evidence of", "no sign of", "unremarkable", "normal",
     "negative", "free", "excluded", "ruled out",
 }
+
+UNCERTAINTY_PATTERNS = (
+    r"\bpossible\b",
+    r"\bpossibly\b",
+    r"\bprobable\b",
+    r"\bprobably\b",
+    r"\blikely\b",
+    r"\bmay\b",
+    r"\bmight\b",
+    r"\bcould\b",
+    r"\bcannot\s+exclude\b",
+    r"\bcan(?:not|'t)\s+rule\s+out\b",
+    r"\bsuspicious\s+for\b",
+    r"\bsuggestive\s+of\b",
+    r"\bquestionable\b",
+)
+
+_CLAUSE_BOUNDARY = re.compile(
+    r"(?:[.;\n]+|,\s+(?:but|however|although|while|whereas)\b|\b(?:but|however|although|whereas)\b)",
+    flags=re.IGNORECASE,
+)
 
 # Anatomical location patterns (ordered: more specific first)
 _LOCATION_PATTERNS = [
@@ -496,53 +527,196 @@ class ReportNLPParser:
                 return m.group(0).strip()
         return None
 
-    def _extract_findings(self, text: str) -> Tuple[Dict[str, bool], List[Dict]]:
+    @staticmethod
+    def _clause_bounds(text: str, position: int) -> Tuple[int, int]:
+        start = 0
+        end = len(text)
+        for boundary in _CLAUSE_BOUNDARY.finditer(text):
+            if boundary.end() <= position:
+                start = boundary.end()
+            elif boundary.start() >= position:
+                end = boundary.start()
+                break
+        return start, end
+
+    @staticmethod
+    def _assertion_for_clause(clause: str, keyword: str, keyword_start: int) -> str:
+        clause_lower = clause.lower()
+        keyword_lower = keyword.lower()
+        escaped = re.escape(keyword_lower)
+        absent_patterns = (
+            rf"\bno(?:\s+evidence\s+of|\s+sign\s+of)?\s+[^.;]*{escaped}",
+            rf"\bwithout\s+[^.;]*{escaped}",
+            rf"\babsence\s+of\s+[^.;]*{escaped}",
+            rf"\bnegative\s+for\s+[^.;]*{escaped}",
+            rf"\bfree\s+of\s+[^.;]*{escaped}",
+            rf"{escaped}[^.;]*(?:\bis\s+absent\b|\bare\s+absent\b|\bnot\s+seen\b|\bnot\s+identified\b|\bexcluded\b|\bruled\s+out\b)",
+        )
+        positive_patterns = (
+            rf"\bno\s+(?:(?:significant|interval)\s+)*change\s+in\s+[^.;]*{escaped}",
+            rf"{escaped}[^.;]*(?:\bstable\b|\bunchanged\b|\bnot\s+significantly\s+changed\b)",
+        )
+        cues = []
+        for pattern in UNCERTAINTY_PATTERNS:
+            for match in re.finditer(pattern, clause_lower):
+                cues.append((abs(match.start() - keyword_start), ASSERTION_UNCERTAIN))
+        for pattern in absent_patterns:
+            for match in re.finditer(pattern, clause_lower):
+                cues.append((abs(match.start() - keyword_start), ASSERTION_EXPLICITLY_ABSENT))
+        for pattern in positive_patterns:
+            for match in re.finditer(pattern, clause_lower):
+                cues.append((abs(match.start() - keyword_start), ASSERTION_PRESENT))
+
+        if cues:
+            # Nearest local cue wins. On an exact tie, uncertainty is safer than
+            # a specific positive/stability cue, which is safer than a generic
+            # explicit-negative cue.
+            tie_priority = {
+                ASSERTION_UNCERTAIN: 0,
+                ASSERTION_PRESENT: 1,
+                ASSERTION_EXPLICITLY_ABSENT: 2,
+            }
+            cues.sort(key=lambda item: (item[0], tie_priority[item[1]]))
+            return cues[0][1]
+        return ASSERTION_PRESENT
+
+    @staticmethod
+    def _aggregate_assertions(states: List[str]) -> Tuple[str, Optional[str]]:
+        unique = set(states)
+        if len(unique) == 1:
+            return states[0], None
+        return ASSERTION_UNCERTAIN, "conflicting_local_assertions"
+
+    def _extract_findings(self, text: str) -> Tuple[Dict[str, bool], List[Dict], List[Dict], Dict]:
         """
-        Extract presence/absence for each finding, plus detailed location/severity.
+        Extract four-state assertions from findings text only.
 
         Returns:
-            findings:          flat {finding_name: bool} dict for registry/training
-            findings_detailed: list of {finding, location, severity, present} for report
+            findings: legacy explicitly present/absent map
+            findings_detailed: compatibility view of mentioned findings
+            finding_assertions: V2 four-state assertion records
+            parser_audit: per-report audit record
         """
         findings: Dict[str, bool] = {}
         findings_detailed: List[Dict] = []
+        finding_assertions: List[Dict] = []
         text_lower = text.lower()
-
-        # Pre-compute text embedding once (if available)
-        text_emb = self._encode(text) if self._use_embeddings else None
+        matched_ranges: List[Tuple[int, int]] = []
+        warnings: List[Dict] = []
 
         for finding in self._findings_list:
             keyword = finding.replace("_", " ")
-            # Find all occurrences of this keyword
-            matches = list(re.finditer(re.escape(keyword), text_lower))
+            matches = list(re.finditer(rf"(?<!\w){re.escape(keyword)}(?!\w)", text_lower))
 
             if not matches:
-                findings[finding] = False
+                finding_assertions.append({
+                    "concept_id": stable_concept_id(finding),
+                    "finding": finding,
+                    "assertion": ASSERTION_NOT_MENTIONED,
+                    "locations": [],
+                    "severity": None,
+                    "source_spans": [],
+                    "parser_confidence": 0.6,
+                    "parsing_warnings": [],
+                })
                 continue
 
-            negated = self._is_negated(text, finding)
+            states = []
+            locations = []
+            severities = []
+            source_spans = []
+            for match in matches:
+                clause_start, clause_end = self._clause_bounds(text, match.start())
+                clause = text[clause_start:clause_end]
+                state = self._assertion_for_clause(
+                    clause,
+                    keyword,
+                    keyword_start=match.start() - clause_start,
+                )
+                states.append(state)
+                matched_ranges.append((match.start(), match.end()))
 
-            if self._use_embeddings and text_emb is not None:
-                radbert_present = self._extract_finding_embedding(finding, text_emb)
-                present = False if negated else radbert_present
-            else:
-                present = not negated
+                location = self._extract_location(text, match.start(), match.end())
+                severity = self._extract_severity(text, match.start(), match.end())
+                if location and location not in locations:
+                    locations.append(location)
+                if severity and severity not in severities:
+                    severities.append(severity)
+                source_spans.append({
+                    "start": clause_start,
+                    "end": clause_end,
+                    "text": clause,
+                    "matched_start": match.start(),
+                    "matched_end": match.end(),
+                    "assertion": state,
+                })
 
-            findings[finding] = present
+            assertion, warning = self._aggregate_assertions(states)
+            assertion_warnings = [warning] if warning else []
+            if warning:
+                warnings.append({"concept_id": stable_concept_id(finding), "warning": warning})
 
-            # Extract location and severity from the first match's context
-            first_match = matches[0]
-            location = self._extract_location(text, first_match.start(), first_match.end())
-            severity = self._extract_severity(text, first_match.start(), first_match.end())
+            if assertion in (ASSERTION_PRESENT, ASSERTION_EXPLICITLY_ABSENT):
+                findings[finding] = assertion == ASSERTION_PRESENT
 
-            detail: Dict = {"finding": finding, "present": present}
-            if location:
-                detail["location"] = location
-            if severity:
-                detail["severity"] = severity
+            detail = {
+                "finding": finding,
+                "assertion": assertion,
+                "present": assertion == ASSERTION_PRESENT,
+            }
+            if locations:
+                detail["locations"] = locations
+            if severities:
+                detail["severity"] = severities[0]
             findings_detailed.append(detail)
 
-        return findings, findings_detailed
+            finding_assertions.append({
+                "concept_id": stable_concept_id(finding),
+                "finding": finding,
+                "assertion": assertion,
+                "locations": locations,
+                "severity": severities[0] if severities else None,
+                "source_spans": source_spans,
+                "parser_confidence": 0.7 if warning or assertion == ASSERTION_UNCERTAIN else 0.95,
+                "parsing_warnings": assertion_warnings,
+            })
+
+        assertion_counts: Dict[str, int] = {}
+        for item in finding_assertions:
+            state = item["assertion"]
+            assertion_counts[state] = assertion_counts.get(state, 0) + 1
+
+        unparsed_sentences = []
+        for sentence in re.finditer(r"[^.!?\n]+(?:[.!?]+|$)", text):
+            sentence_text = sentence.group(0)
+            if sentence_text.strip() and not any(
+                sentence.start() <= start < sentence.end() for start, _ in matched_ranges
+            ):
+                unparsed_sentences.append({
+                    "start": sentence.start(),
+                    "end": sentence.end(),
+                    "text": sentence_text,
+                })
+
+        parser_audit = {
+            "schema_name": "scanalyze.report_parser_audit",
+            "schema_version": REPORT_SCHEMA_VERSION,
+            "findings_text_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+            "assertion_counts": assertion_counts,
+            "warning_counts": {
+                warning: sum(1 for item in warnings if item["warning"] == warning)
+                for warning in sorted({item["warning"] for item in warnings})
+            },
+            "warnings": warnings,
+            "unparsed_sentences": unparsed_sentences,
+            "low_confidence_concept_ids": [
+                item["concept_id"]
+                for item in finding_assertions
+                if item["parser_confidence"] < 0.8 and item["assertion"] != ASSERTION_NOT_MENTIONED
+            ],
+            "not_mentioned_as_absent_count": 0,
+        }
+        return findings, findings_detailed, finding_assertions, parser_audit
 
     # ── Public API ─────────────────────────────────────────────────────────────
 
@@ -558,8 +732,8 @@ class ReportNLPParser:
             {
                 "diagnosis":          str,        # normalized ML label (for registry/training)
                 "diagnosis_specific": str,        # full specificity (for structured report)
-                "findings":           dict,       # flat {finding: bool} for registry/training
-                "findings_detailed":  list,       # [{finding, location, severity, present}, ...]
+                "finding_assertions": list,       # four-state findings-only assertions
+                "parser_audit":       dict,
                 "confidence":         float,
             }
         """
@@ -571,33 +745,34 @@ class ReportNLPParser:
             full_text=full_text,
         )
 
-        findings, findings_detailed = self._extract_findings(full_text)
+        findings, findings_detailed, finding_assertions, parser_audit = self._extract_findings(
+            findings_text
+        )
 
         return {
             "diagnosis": ml_label,
             "diagnosis_specific": specific_label,
             "findings": findings,
             "findings_detailed": findings_detailed,
+            "finding_assertions": finding_assertions,
+            "parser_audit": parser_audit,
             "confidence": round(confidence, 4),
         }
 
     def parse_batch(self, reports: List[dict]) -> List[dict]:
         """Parse a batch of reports."""
-        return [
-            self.parse_report(
-                findings_text=r.get("findings_text", ""),
-                opinion_text=r.get("opinion_text", ""),
-            )
-            for r in reports
-        ]
+        parsed = []
+        for report in reports:
+            findings_text, opinion_text = approved_report_text(report)
+            parsed.append(self.parse_report(findings_text, opinion_text))
+        return parsed
 
     def enrich_report_json(self, report_json: dict) -> dict:
         """
         Enrich a report JSON dict with NLP-extracted diagnosis and findings.
 
-        Only fills in missing/empty fields — does not overwrite existing data.
-        Adds both normalized (diagnosis) and specific (diagnosis_specific) fields,
-        plus findings_detailed for the structured report.
+        Approved findings/opinion text is preserved exactly while derived
+        assertions and parser audit fields are refreshed when missing.
 
         Args:
             report_json: Dict with at least 'findings_text' and 'opinion_text'
@@ -605,15 +780,32 @@ class ReportNLPParser:
         Returns:
             Enriched dict (mutated in-place and returned)
         """
-        needs_diagnosis = not report_json.get("diagnosis", "").strip()
-        needs_findings = not report_json.get("findings")
+        findings_text, opinion_text = approved_report_text(report_json)
+        report_json.setdefault("approved_report", {
+            "findings": findings_text,
+            "opinion": opinion_text,
+        })
+        report_json["schema_name"] = REPORT_SCHEMA_NAME
+        report_json["schema_version"] = REPORT_SCHEMA_VERSION
+        report_json["findings_text"] = findings_text
+        report_json["opinion_text"] = opinion_text
+        report_json["full_report"] = findings_text + "\n" + opinion_text
+        report_json["findings"] = findings_text
+        report_json["opinion"] = opinion_text
+
+        needs_diagnosis = not str(report_json.get("diagnosis", "")).strip()
+        findings_hash = hashlib.sha256(findings_text.encode("utf-8")).hexdigest()
+        needs_findings = (
+            not report_json.get("finding_assertions")
+            or report_json.get("parser_audit", {}).get("findings_text_sha256") != findings_hash
+        )
 
         if not needs_diagnosis and not needs_findings:
             return report_json
 
         parsed = self.parse_report(
-            findings_text=report_json.get("findings_text", ""),
-            opinion_text=report_json.get("opinion_text", ""),
+            findings_text=findings_text,
+            opinion_text=opinion_text,
         )
 
         if needs_diagnosis:
@@ -622,8 +814,10 @@ class ReportNLPParser:
             report_json["diagnosis_specific"] = parsed["diagnosis_specific"]
 
         if needs_findings:
-            report_json["findings"] = parsed["findings"]
+            report_json["legacy_findings"] = parsed["findings"]
             report_json["findings_detailed"] = parsed["findings_detailed"]
+            report_json["finding_assertions"] = parsed["finding_assertions"]
+            report_json["parser_audit"] = parsed["parser_audit"]
         elif not report_json.get("findings_detailed"):
             # findings exist but detailed breakdown is missing — add it
             report_json["findings_detailed"] = parsed["findings_detailed"]

@@ -89,7 +89,7 @@ class Tier2Trainer(Trainer):
         
         finding_logits = self.finding_classifier(features)
         finding_probs = torch.sigmoid(finding_logits)
-        diagnosis_logits = self.diagnosis_reasoner(finding_probs)
+        diagnosis_logits = self.diagnosis_reasoner(finding_probs.detach())
         
         # Report generation (if available)
         report_logits = None

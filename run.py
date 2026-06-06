@@ -39,6 +39,7 @@ After preprocessing, output_dir/ will contain:
 """
 
 import argparse
+import json
 import sys
 from pathlib import Path
 import torch
@@ -65,6 +66,7 @@ def parse_args():
     # Data paths
     parser.add_argument("--data_dir", type=str, help="Raw data root (anonymized/)")
     parser.add_argument("--tier1_data", type=str, help="Tier 1 preprocessed dir (diagnosis-named subfolders or flat NPZ)")
+    parser.add_argument("--tier1_reports", type=str, help="Enriched report JSON directory required for Tier 1 findings supervision")
     parser.add_argument("--tier2_data", type=str, help="Tier 2 output dir (contains preprocessed/ and reports/)")
     parser.add_argument("--output_dir", type=str, default="./output")
     parser.add_argument("--preprocessed_dir", type=str)
@@ -185,8 +187,24 @@ def run_preprocessing(args, config, logger):
     try:
         nlp_parser = ReportNLPParser(device="auto")
     except Exception as e:
-        logger.warning(f"  NLP parser failed to load ({e}). Reports will have empty labels.")
-        nlp_parser = None
+        raise RuntimeError(
+            "Report parser initialization failed; refusing to create reports without "
+            f"findings supervision: {e}"
+        ) from e
+
+    # Enrich or migrate every report before scan preprocessing. This keeps
+    # already-preprocessed scans usable while ensuring training never sees V1
+    # boolean labels or opinion-derived findings.
+    from data.report_schema import validate_structured_report
+    for report_path in sorted(reports_out.glob("*.json")):
+        with open(report_path, "r", encoding="utf-8") as handle:
+            report_data = json.load(handle)
+        report_data = nlp_parser.enrich_report_json(report_data)
+        validate_structured_report(report_data)
+        temp_path = report_path.with_suffix(".json.tmp")
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(report_data, handle, indent=2)
+        temp_path.replace(report_path)
 
     # Step 3: Preprocess each patient scan + enrich report
     logger.info("Step 3: Preprocessing DICOM scans and enriching reports ...")
@@ -261,8 +279,10 @@ def run_preprocessing(args, config, logger):
                     output_report_json_path=report_json_out,
                 )
             else:
-                logger.warning(f"  No report found for {case_id} — preprocessing scan only")
-                worker_preprocessor.preprocess_and_save(patient_dir, npz_out)
+                raise ValueError(
+                    f"No approved report found for {case_id}; refusing to create "
+                    "an unsupervised training case"
+                )
             return case_id, "success", None
         except Exception as exc:
             return case_id, "failed", str(exc)
@@ -298,6 +318,16 @@ def run_preprocessing(args, config, logger):
                     logger.error(f"  Failed {case_id}: {err}")
 
     logger.info(f"Preprocessing complete: {success} success, {failed} failed")
+    from data.report_schema import write_parser_audit_summary
+    audit_summary = write_parser_audit_summary(
+        sorted(reports_out.glob("*.json")),
+        output_dir / "report_parser_audit.json",
+    )
+    logger.info(
+        "Report parser audit: %s reports, %s unparsed sentences, zero not-mentioned-as-absent",
+        audit_summary["reports_seen"],
+        audit_summary["unparsed_sentence_count"],
+    )
     logger.info(f"Output: {output_dir}")
     return output_dir
 
@@ -358,7 +388,6 @@ def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
 def run_tier1_training(args, config, logger):
     from data import Tier1Dataset
     from data.augmentation import get_train_transforms, get_val_transforms
-    from knowledge_graph import SoftLabelGenerator
     import torch.utils.data
 
     logger.info("Starting Tier 1 training ...")
@@ -373,7 +402,13 @@ def run_tier1_training(args, config, logger):
 
     if tier1_data:
         data_dir = Path(tier1_data)
-        reports_dir = None
+        tier1_reports = getattr(args, "tier1_reports", None) or config.tier1_reports_dir
+        if not tier1_reports:
+            raise ValueError(
+                "--tier1_reports is required with --tier1_data; Tier 1 no longer "
+                "uses diagnosis-derived finding labels"
+            )
+        reports_dir = Path(tier1_reports)
     else:
         # Small dataset mode: flat NPZ files in output/preprocessed/, reports in output/reports/
         data_dir = Path(tier2_data) / "preprocessed"
@@ -382,7 +417,8 @@ def run_tier1_training(args, config, logger):
         logger.info("Small dataset mode: Tier 1 reuses Tier 2 preprocessed data")
 
     # ── Build registry ────────────────────────────────────────────────────────
-    registry = _build_or_load_registry(config, tier2_data, logger, args=args)
+    registry_source = reports_dir if tier1_data else tier2_data
+    registry = _build_or_load_registry(config, str(registry_source), logger, args=args)
 
     # Populate config dimensions from registry
     config.data.num_findings = registry.num_findings
@@ -394,12 +430,10 @@ def run_tier1_training(args, config, logger):
             "Run preprocessing first so reports have NLP-extracted labels."
         )
 
-    soft_label_gen = SoftLabelGenerator(registry=registry)
     train_transform = get_train_transforms(config)
     val_transform = get_val_transforms(config)
 
     dataset_kwargs = dict(
-        soft_label_generator=soft_label_gen,
         registry=registry,
         reports_dir=str(reports_dir) if reports_dir else None,
     )

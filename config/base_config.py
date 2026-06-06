@@ -149,6 +149,7 @@ class BaseConfig:
     
     # Paths
     tier1_data_dir: Optional[str] = None
+    tier1_reports_dir: Optional[str] = None
     tier2_data_dir: Optional[str] = None
     output_dir: str = "./output"
     checkpoint_dir: str = "./checkpoints"
@@ -227,6 +228,7 @@ class BaseConfig:
             'tier1': self.tier1.__dict__.copy(),
             'tier2': self.tier2.__dict__.copy(),
             'tier1_data_dir': self.tier1_data_dir,
+            'tier1_reports_dir': self.tier1_reports_dir,
             'tier2_data_dir': self.tier2_data_dir,
             'output_dir': self.output_dir,
             'checkpoint_dir': self.checkpoint_dir,

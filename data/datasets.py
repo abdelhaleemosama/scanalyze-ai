@@ -8,11 +8,12 @@ from typing import Dict, Optional, List, Callable, Tuple, TYPE_CHECKING
 import json
 import logging
 
-from knowledge_graph.soft_label_generator import SoftLabelGenerator, HardLabelExtractor
+from knowledge_graph.soft_label_generator import SoftLabelGenerator
 from knowledge_graph.diagnosis_finding_mappings import (
     normalize_diagnosis_name,
     get_diagnosis_index,
 )
+from .report_schema import approved_report_text, assertion_targets, validate_structured_report
 
 if TYPE_CHECKING:
     from knowledge_graph.data_registry import DataRegistry
@@ -73,10 +74,29 @@ def _apply_series_transform(transform, lung_series, mediastinum_series, series_m
     return lung_aug, mediastinum_aug
 
 
+def _load_report_assertion_targets(report_path: str, finding_to_index: Dict[str, int]):
+    with open(report_path, "r", encoding="utf-8") as handle:
+        report = json.load(handle)
+    validate_structured_report(report)
+    if not report["finding_assertions"]:
+        raise ValueError(
+            f"Report {report_path} has no finding_assertions; run successful report enrichment first"
+        )
+    targets, loss_mask, assertion_codes = assertion_targets(
+        report["finding_assertions"],
+        finding_to_index,
+    )
+    return (
+        report,
+        np.asarray(targets, dtype=np.float32),
+        np.asarray(loss_mask, dtype=np.float32),
+        np.asarray(assertion_codes, dtype=np.int64),
+    )
+
+
 class Tier1Dataset(Dataset):
     """
-    Dataset for Tier 1 training (diagnosis-only labels).
-    Uses knowledge graph for soft finding labels.
+    Dataset for Tier 1 training using findings-only report assertions.
     
     Expected data structure:
     preprocessed_dir/
@@ -111,14 +131,11 @@ class Tier1Dataset(Dataset):
             data_dir: Path to preprocessed data directory
             split: 'train', 'val', or 'test'
             transform: Optional data augmentation transform
-            soft_label_generator: Generator for soft finding labels
-            registry: DataRegistry instance (preferred). If provided and soft_label_generator
-                      is not given, creates a registry-aware SoftLabelGenerator.
+            soft_label_generator: Deprecated compatibility argument; ignored.
+            registry: DataRegistry defining stable finding and diagnosis IDs.
             split_ratio: (train, val, test) split ratios
             seed: Random seed for splitting
-            reports_dir: Optional path to reports directory. When set, diagnosis is
-                         read from the corresponding <case_id>.json report file for
-                         each NPZ in the flat preprocessed dir (small dataset mode).
+            reports_dir: Required directory containing enriched report JSON files.
         """
         self.data_dir = Path(data_dir)
         self.split = split
@@ -127,13 +144,17 @@ class Tier1Dataset(Dataset):
         self.reports_dir = Path(reports_dir) if reports_dir else None
         self.max_series_count = max_series_count
         
-        # Build soft label generator: use provided, or create from registry, or legacy
+        if registry is None:
+            raise ValueError("Tier1Dataset requires a DataRegistry for stable finding IDs")
+        if self.reports_dir is None:
+            raise ValueError(
+                "Tier1Dataset requires reports_dir with enriched finding_assertions; "
+                "diagnosis-derived soft labels are not valid Tier 1 supervision"
+            )
         if soft_label_generator is not None:
-            self.soft_label_gen = soft_label_generator
-        elif registry is not None:
-            self.soft_label_gen = SoftLabelGenerator(registry=registry)
-        else:
-            self.soft_label_gen = SoftLabelGenerator()
+            logger.warning(
+                "soft_label_generator is ignored; Tier 1 supervision comes from findings-only assertions"
+            )
         
         # Find all samples
         self.samples = self._find_samples()
@@ -147,7 +168,7 @@ class Tier1Dataset(Dataset):
         """Find all preprocessed samples."""
         samples = []
         
-        # Check for folder structure (diagnosis/case.npz)
+        # Check for folder structure (diagnosis/case.npz).
         has_subfolders = any(
             p.is_dir() for p in self.data_dir.iterdir() 
             if not p.name.startswith('.')
@@ -160,15 +181,20 @@ class Tier1Dataset(Dataset):
                     diagnosis = normalize_diagnosis_name(diagnosis_dir.name)
                     
                     for npz_file in diagnosis_dir.glob("*.npz"):
+                        report_json = self.reports_dir / f"{npz_file.stem}.json"
+                        if not report_json.exists():
+                            raise ValueError(
+                                f"No enriched report assertion file for {npz_file.stem}: "
+                                f"{report_json}"
+                            )
                         samples.append({
                             'path': str(npz_file),
+                            'report_path': str(report_json),
                             'diagnosis': diagnosis,
                             'case_id': npz_file.stem,
                         })
-
-        elif self.reports_dir is not None:
-            # Mode 3: Flat NPZ + external reports dir (small dataset mode).
-            # Diagnosis is read from reports_dir/<case_id>.json.
+        else:
+            # Flat NPZ + external enriched reports.
             for npz_file in self.data_dir.glob("*.npz"):
                 case_id = npz_file.stem
                 report_json = self.reports_dir / f"{case_id}.json"
@@ -180,39 +206,16 @@ class Tier1Dataset(Dataset):
                         diagnosis = report_data.get("diagnosis", "unknown") or "unknown"
                         diagnosis = normalize_diagnosis_name(diagnosis)
                     except Exception as e:
-                        logger.warning(f"Failed to read report for {case_id}: {e}")
-                        diagnosis = "unknown"
+                        raise ValueError(f"Failed to read report for {case_id}: {e}") from e
                 else:
-                    logger.debug(f"No report JSON for {case_id}; skipping")
-                    continue
+                    raise ValueError(f"No enriched report assertion file for {case_id}: {report_json}")
 
                 samples.append({
                     'path': str(npz_file),
+                    'report_path': str(report_json),
                     'diagnosis': diagnosis,
                     'case_id': case_id,
                 })
-
-        else:
-            # Mode 2: Flat structure — case.npz with embedded diagnosis metadata
-            for npz_file in self.data_dir.glob("*.npz"):
-                try:
-                    # Try to load diagnosis from file
-                    data = np.load(npz_file, allow_pickle=True)
-                    if 'diagnosis' in data:
-                        diagnosis = data['diagnosis'].item()
-                        if isinstance(diagnosis, bytes):
-                            diagnosis = diagnosis.decode('utf-8')
-                        diagnosis = normalize_diagnosis_name(diagnosis)
-                    else:
-                        diagnosis = 'unknown'
-                    
-                    samples.append({
-                        'path': str(npz_file),
-                        'diagnosis': diagnosis,
-                        'case_id': npz_file.stem,
-                    })
-                except Exception as e:
-                    logger.warning(f"Failed to load {npz_file}: {e}")
         
         return samples
     
@@ -255,9 +258,9 @@ class Tier1Dataset(Dataset):
             series_mask,
         )
         
-        # Generate soft labels from knowledge graph
-        finding_labels, finding_weights = self.soft_label_gen.generate_soft_labels(
-            sample['diagnosis']
+        _, finding_labels, finding_loss_mask, assertion_codes = _load_report_assertion_targets(
+            sample["report_path"],
+            self.registry.finding_to_index,
         )
         
         # Get diagnosis label — prefer registry, fall back to legacy
@@ -272,9 +275,11 @@ class Tier1Dataset(Dataset):
             'radiomics': torch.from_numpy(radiomics),  # (S, R)
             'series_mask': torch.from_numpy(series_mask),
             'finding_labels': torch.from_numpy(finding_labels),
-            'finding_weights': torch.from_numpy(finding_weights),
+            'finding_weights': torch.from_numpy(finding_loss_mask),
+            'finding_loss_mask': torch.from_numpy(finding_loss_mask),
+            'finding_assertion_codes': torch.from_numpy(assertion_codes),
             'diagnosis_label': torch.tensor(diagnosis_label, dtype=torch.long),
-            'has_hard_labels': torch.tensor(False),
+            'has_hard_labels': torch.tensor(True),
             'case_id': sample['case_id'],
         }
 
@@ -292,18 +297,8 @@ class Tier2Dataset(Dataset):
         ├── case_001.json
         └── case_002.json
     
-    Report JSON format:
-    {
-        "diagnosis": "lung_cancer",
-        "findings": {
-            "nodule": true,
-            "mass": true,
-            ...
-        },
-        "findings_text": "...",
-        "opinion_text": "...",
-        "full_report": "..."
-    }
+    Report JSON files must follow the V2 structured-report schema and include
+    findings-only ``finding_assertions``.
     """
     
     def __init__(
@@ -342,7 +337,8 @@ class Tier2Dataset(Dataset):
         self.preprocessed_dir = self.data_dir / "preprocessed"
         self.reports_dir = self.data_dir / "reports"
         
-        self.hard_label_extractor = HardLabelExtractor(registry=registry)
+        if registry is None:
+            raise ValueError("Tier2Dataset requires a DataRegistry for stable finding IDs")
         
         # Find samples
         self.samples = self._find_samples()
@@ -357,44 +353,29 @@ class Tier2Dataset(Dataset):
         for npz_file in self.preprocessed_dir.glob("*.npz"):
             case_id = npz_file.stem
 
-            # Prefer already-converted .json; fall back to raw .txt
             json_report = self.reports_dir / f"{case_id}.json"
-            txt_report = self.reports_dir / f"{case_id}.txt"
-
             if json_report.exists():
                 report_file = json_report
-                is_raw = False
-            elif txt_report.exists():
-                report_file = txt_report
-                is_raw = True
             else:
-                continue
+                raise ValueError(f"No enriched report assertion file for {case_id}: {json_report}")
 
             try:
                 with open(report_file) as f:
                     report_data = json.load(f)
-
-                if is_raw:
-                    findings_text = report_data.get('findings', '')
-                    opinion_text = report_data.get('opinion', '')
-                    report_text = findings_text + "\n" + opinion_text
-                    findings = {}
-                    diagnosis = report_data.get('diagnosis', '') or ''
-                else:
-                    report_text = report_data.get('full_report', '') or report_data.get('findings_text', '')
-                    findings = report_data.get('findings', {})
-                    diagnosis = report_data.get('diagnosis', 'unknown')
+                validate_structured_report(report_data)
+                findings_text, opinion_text = approved_report_text(report_data)
+                report_text = findings_text + "\n" + opinion_text
+                diagnosis = report_data.get('diagnosis', 'unknown')
 
                 samples.append({
                     'npz_path': str(npz_file),
                     'report_path': str(report_file),
                     'case_id': case_id,
                     'diagnosis': normalize_diagnosis_name(diagnosis or 'unknown'),
-                    'findings': findings,
                     'report_text': report_text,
                 })
             except Exception as e:
-                logger.warning(f"Failed to load report for {case_id}: {e}")
+                raise ValueError(f"Failed to load report for {case_id}: {e}") from e
 
         return samples
     
@@ -437,9 +418,10 @@ class Tier2Dataset(Dataset):
             series_mask,
         )
         
-        # Extract hard labels from findings
-        finding_labels = self.hard_label_extractor.extract_labels(sample['findings'])
-        finding_weights = np.ones_like(finding_labels)  # Full confidence for hard labels
+        _, finding_labels, finding_loss_mask, assertion_codes = _load_report_assertion_targets(
+            sample["report_path"],
+            self.registry.finding_to_index,
+        )
         
         # Get diagnosis label — prefer registry, fall back to legacy
         if self.registry is not None:
@@ -479,7 +461,9 @@ class Tier2Dataset(Dataset):
             'radiomics': torch.from_numpy(radiomics),
             'series_mask': torch.from_numpy(series_mask),
             'finding_labels': torch.from_numpy(finding_labels),
-            'finding_weights': torch.from_numpy(finding_weights),
+            'finding_weights': torch.from_numpy(finding_loss_mask),
+            'finding_loss_mask': torch.from_numpy(finding_loss_mask),
+            'finding_assertion_codes': torch.from_numpy(assertion_codes),
             'diagnosis_label': torch.tensor(diagnosis_label, dtype=torch.long),
             'has_hard_labels': torch.tensor(True),
             'report_ids': torch.from_numpy(report_ids),
@@ -569,6 +553,7 @@ def create_data_loaders(
         extra_kwargs = {
             'soft_label_generator': soft_label_generator,
             'registry': registry,
+            'reports_dir': config.tier1_reports_dir,
             'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
         }
         batch_size = config.tier1.batch_size

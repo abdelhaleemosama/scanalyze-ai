@@ -11,8 +11,10 @@ logger = logging.getLogger(__name__)
 
 class SoftBCEWithWeights(nn.Module):
     """
-    Binary Cross Entropy loss for soft labels with per-sample weights.
-    Handles uncertainty in knowledge-graph-derived labels.
+    Masked binary cross entropy for report-derived assertion targets.
+
+    The weights tensor is an assertion-loss mask. In particular,
+    ``not_mentioned`` concepts must have weight zero.
     """
     
     def __init__(self, reduction: str = 'mean', label_smoothing: float = 0.0):
@@ -83,10 +85,17 @@ class SoftBCEWithWeights(nn.Module):
             return torch.tensor(1.0, device=logits.device, requires_grad=True)
         
         if self.reduction == 'mean':
-            return weighted_bce.mean()
+            weight_sum = weights.sum()
+            if weight_sum.item() == 0:
+                return logits.sum() * 0.0
+            return weighted_bce.sum() / weight_sum
         elif self.reduction == 'sum':
             return weighted_bce.sum()
         return weighted_bce
+
+
+class MaskedAssertionBCE(SoftBCEWithWeights):
+    """Semantic name for the V2 findings assertion loss."""
 
 
 class HybridFindingLoss(nn.Module):
@@ -113,7 +122,7 @@ class HybridFindingLoss(nn.Module):
         self.soft_weight = soft_weight
         self.hard_weight = hard_weight
         self.soft_loss = SoftBCEWithWeights(label_smoothing=label_smoothing)
-        self.hard_loss = nn.BCEWithLogitsLoss()
+        self.hard_loss = MaskedAssertionBCE(label_smoothing=label_smoothing)
     
     def forward(
         self,
@@ -145,7 +154,12 @@ class HybridFindingLoss(nn.Module):
                 hard_mask = has_hard_labels.bool()
                 hard_logits = logits[hard_mask]
                 hard_targets = hard_labels[hard_mask]
-                loss = loss + self.hard_weight * self.hard_loss(hard_logits, hard_targets)
+                hard_weights = soft_weights[hard_mask]
+                loss = loss + self.hard_weight * self.hard_loss(
+                    hard_logits,
+                    hard_targets,
+                    hard_weights,
+                )
         
         return loss
 
@@ -208,7 +222,7 @@ class CombinedLoss(nn.Module):
         finding_loss_weight: float = 1.0,
         diagnosis_loss_weight: float = 1.0,
         report_loss_weight: float = 1.0,
-        use_soft_labels: bool = True,
+        use_soft_labels: bool = False,
         soft_label_weight: float = 0.3,
         hard_label_weight: float = 0.7,
         label_smoothing: float = 0.0,
@@ -241,7 +255,7 @@ class CombinedLoss(nn.Module):
                 label_smoothing=label_smoothing,
             )
         else:
-            self.finding_loss_fn = nn.BCEWithLogitsLoss()
+            self.finding_loss_fn = MaskedAssertionBCE(label_smoothing=label_smoothing)
         
         # Diagnosis loss
         self.diagnosis_loss_fn = nn.CrossEntropyLoss(label_smoothing=label_smoothing)
@@ -280,7 +294,11 @@ class CombinedLoss(nn.Module):
                 has_hard_labels=has_hard_labels,
             )
         else:
-            losses['finding_loss'] = self.finding_loss_fn(finding_logits, finding_labels)
+            losses['finding_loss'] = self.finding_loss_fn(
+                finding_logits,
+                finding_labels,
+                finding_weights,
+            )
         
         # Diagnosis loss
         losses['diagnosis_loss'] = self.diagnosis_loss_fn(diagnosis_logits, diagnosis_labels)

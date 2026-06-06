@@ -243,15 +243,25 @@ class DataRegistry:
                     if normalized and normalized != 'unknown':
                         diagnoses.add(normalized)
 
-                # Extract finding names only when findings is a dict
-                # (raw text strings are handled by the NLP parser separately)
-                findings_val = report.get('findings', {})
-                if isinstance(findings_val, dict):
-                    for finding_name in findings_val.keys():
+                assertions = report.get("finding_assertions", [])
+                if isinstance(assertions, list) and assertions:
+                    for assertion in assertions:
+                        if assertion.get("assertion") == "not_mentioned":
+                            continue
+                        finding_name = assertion.get("finding") or str(
+                            assertion.get("concept_id", "")
+                        ).split(":", 1)[-1]
                         normalized_f = self._normalize_name(finding_name)
                         if normalized_f:
                             findings.add(normalized_f)
-                # else: findings is raw text — skip, NLP parser handles it
+                else:
+                    # Legacy compatibility for already-enriched V1 reports.
+                    findings_val = report.get('legacy_findings', report.get('findings', {}))
+                    if isinstance(findings_val, dict):
+                        for finding_name in findings_val.keys():
+                            normalized_f = self._normalize_name(finding_name)
+                            if normalized_f:
+                                findings.add(normalized_f)
 
             except Exception as e:
                 logger.debug(f"Failed to parse {report_file}: {e}")

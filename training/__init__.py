@@ -15,7 +15,7 @@ NEW: Optimized trainers with all 11 improvements:
 11. Better Checkpointing - full state for perfect resume
 """
 
-from .losses import SoftBCEWithWeights, HybridFindingLoss, CombinedLoss
+from .losses import SoftBCEWithWeights, MaskedAssertionBCE, HybridFindingLoss, CombinedLoss
 from .trainer import Trainer
 from .tier1_trainer import Tier1Trainer
 from .tier2_trainer import Tier2Trainer, create_tier2_trainer
@@ -38,6 +38,7 @@ from .tier1_trainer_optimized import (
 __all__ = [
     # Original trainers
     'SoftBCEWithWeights',
+    'MaskedAssertionBCE',
     'HybridFindingLoss',
     'CombinedLoss',
     'Trainer',

@@ -27,7 +27,7 @@ from .trainer_optimized import (
     OptimizedTrainer, AdaptiveCurriculum, ModelEMA,
     get_cosine_schedule_with_warmup, compile_model
 )
-from .losses import SoftBCEWithWeights
+from .losses import MaskedAssertionBCE
 from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner
 
 logger = logging.getLogger(__name__)
@@ -124,7 +124,7 @@ class OptimizedTier1Trainer(OptimizedTrainer):
         )
         
         # Loss functions
-        self.finding_loss_fn = SoftBCEWithWeights()
+        self.finding_loss_fn = MaskedAssertionBCE()
         self.diagnosis_loss_fn = nn.CrossEntropyLoss()
         
         # Loss weights from config
@@ -163,7 +163,7 @@ class OptimizedTier1Trainer(OptimizedTrainer):
         
         finding_logits = self.finding_classifier(features)
         finding_probs = torch.sigmoid(finding_logits)
-        diagnosis_logits = self.diagnosis_reasoner(finding_probs)
+        diagnosis_logits = self.diagnosis_reasoner(finding_probs.detach())
         
         # Compute losses
         finding_loss = self.finding_loss_fn(

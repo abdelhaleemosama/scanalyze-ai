@@ -302,26 +302,30 @@ class Preprocessor:
             with open(report_path, "r", encoding="utf-8") as f:
                 report_data = json.load(f)
         except Exception as e:
-            logger.error(f"Failed to read report {report_path}: {e}")
-            return npz_path, output_report_json_path
+            raise ValueError(f"Failed to read approved report {report_path}: {e}") from e
 
-        # Normalise raw .txt format (findings/opinion keys → findings_text/opinion_text)
-        if "findings_text" not in report_data and "findings" in report_data:
-            raw_findings = report_data.pop("findings", "")
-            raw_opinion = report_data.pop("opinion", "")
+        # Normalise raw .txt format without removing or rewriting approved text.
+        if "findings_text" not in report_data and isinstance(report_data.get("findings"), str):
+            raw_findings = report_data.get("findings", "")
+            raw_opinion = report_data.get("opinion", "")
             if isinstance(raw_findings, str):
                 report_data["findings_text"] = raw_findings
                 report_data["opinion_text"] = raw_opinion
-                report_data["findings"] = {}
+                report_data["approved_report"] = {
+                    "findings": raw_findings,
+                    "opinion": raw_opinion,
+                }
                 report_data.setdefault("diagnosis", "")
 
         # 3. Enrich with NLP parser if available and needed
         if self.report_parser is not None:
             report_data = self.report_parser.enrich_report_json(report_data)
         else:
-            logger.debug("No report_parser set; skipping NLP enrichment")
+            raise ValueError("A report parser is required to create training report supervision")
 
         # 4. Save enriched report
+        from data.report_schema import validate_structured_report
+        validate_structured_report(report_data)
         output_report_json_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_report_json_path, "w", encoding="utf-8") as f:
             json.dump(report_data, f, indent=2)

@@ -9,7 +9,7 @@ import numpy as np
 from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 
 from .trainer import Trainer
-from .losses import SoftBCEWithWeights, CombinedLoss
+from .losses import MaskedAssertionBCE
 from models import FeatureExtractor, FindingClassifier, DiagnosisReasoner
 
 logger = logging.getLogger(__name__)
@@ -17,8 +17,7 @@ logger = logging.getLogger(__name__)
 
 class Tier1Trainer(Trainer):
     """
-    Trainer for Tier 1: Pretraining on diagnosis-only dataset.
-    Uses knowledge-graph derived soft labels for finding classification.
+    Trainer for Tier 1 using findings-only masked assertion supervision.
     """
     
     def __init__(
@@ -56,7 +55,7 @@ class Tier1Trainer(Trainer):
         super().__init__(config, model, optimizer, scheduler, device, mixed_precision)
         
         # Loss functions
-        self.finding_loss_fn = SoftBCEWithWeights()
+        self.finding_loss_fn = MaskedAssertionBCE()
         self.diagnosis_loss_fn = nn.CrossEntropyLoss()
         
         self.finding_loss_weight = config.tier1.finding_loss_weight
@@ -78,7 +77,7 @@ class Tier1Trainer(Trainer):
         
         finding_logits = self.finding_classifier(features)
         finding_probs = torch.sigmoid(finding_logits)
-        diagnosis_logits = self.diagnosis_reasoner(finding_probs)
+        diagnosis_logits = self.diagnosis_reasoner(finding_probs.detach())
         
         # Compute losses
         finding_loss = self.finding_loss_fn(
