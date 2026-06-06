@@ -5,6 +5,8 @@ from .windowing import apply_window, apply_lung_window, apply_mediastinum_window
 from .volume_processor import VolumeProcessor
 from .radiomics_extractor import RadiomicsExtractor
 from .preprocessor import Preprocessor, preprocess_case, preprocess_dataset
+from .case_package import PatchCasePackageReader, is_case_package, write_case_package
+from .patch_planner import PatchPlanConfig, coverage_audit, plan_full_coverage_patches
 
 __all__ = [
     'DicomLoader',
@@ -17,4 +19,10 @@ __all__ = [
     'Preprocessor',
     'preprocess_case',
     'preprocess_dataset',
+    'PatchCasePackageReader',
+    'is_case_package',
+    'write_case_package',
+    'PatchPlanConfig',
+    'coverage_audit',
+    'plan_full_coverage_patches',
 ]

@@ -78,6 +78,8 @@ class Tier1Trainer(Trainer):
             batch['mediastinum_window'],
             batch['radiomics'],
             batch.get('series_mask'),
+            patch_series_index=batch.get('patch_series_index'),
+            patch_mask=batch.get('patch_mask'),
         )
         
         finding_logits = self.finding_classifier(features)
@@ -117,6 +119,8 @@ class Tier1Trainer(Trainer):
             batch['mediastinum_window'],
             batch['radiomics'],
             batch.get('series_mask'),
+            patch_series_index=batch.get('patch_series_index'),
+            patch_mask=batch.get('patch_mask'),
         )
         
         finding_logits = self.finding_classifier(features)
@@ -167,8 +171,9 @@ class Tier1Trainer(Trainer):
             'history': self.history,
             'pretrained_initialization': self.feature_extractor.get_pretrained_initialization_report(),
             'parameter_trainability': self.feature_extractor.parameter_trainability_report(),
-            'model_input_mode': 'multi_series',
-            'max_series_count': int(getattr(getattr(self.config, 'data', None), 'max_series_count', 4)),
+            'model_input_mode': getattr(self.config.data, 'input_mode', 'legacy_npz'),
+            'patch_shape': list(getattr(self.config.data, 'patch_shape', [])),
+            'patch_overlap': list(getattr(self.config.data, 'patch_overlap', [])),
         }
         
         if self.scheduler:
@@ -236,6 +241,7 @@ def create_tier1_trainer(config, device: str = 'cuda') -> Tier1Trainer:
         radiomics_output_dim=config.model.radiomics_output_dim,
         fused_dim=config.model.fused_feature_dim,
         dropout=config.model.finding_dropout,
+        patch_processing_group_size=config.model.patch_processing_group_size,
     ).to(device)
     feature_extractor.configure_backbone_trainability(
         freeze_pretrained_backbone=config.model.freeze_pretrained_backbone,

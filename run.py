@@ -34,7 +34,7 @@ Data directory structure expected (anonymized/):
 
 After preprocessing, output_dir/ will contain:
     output/
-    ├── preprocessed/   ← .npz files (one per patient)
+    ├── preprocessed/   ← full-coverage case-package directories
     └── reports/        ← enriched .json files (one per patient)
 """
 
@@ -151,7 +151,7 @@ def run_preprocessing(args, config, logger):
     """
     Full preprocessing pipeline for the anonymized/ directory structure:
       1. Convert .txt reports → .json (check_and_convert_reports)
-      2. For each patient: preprocess DICOM → .npz, enrich report with NLP parser
+      2. For each patient: preprocess DICOM → case package, enrich report with NLP parser
       3. Save enriched reports to output_dir/reports/
 
     Returns the output_dir Path (which has preprocessed/ and reports/ subdirs).
@@ -218,6 +218,9 @@ def run_preprocessing(args, config, logger):
         radiomics_dim=config.data.radiomics_features_dim,
         extract_radiomics=True,
         report_parser=nlp_parser,
+        patch_shape=tuple(config.data.patch_shape),
+        patch_overlap=tuple(config.data.patch_overlap),
+        input_mode=config.data.input_mode,
     )
     preprocessor = Preprocessor(**preprocessor_kwargs)
 
@@ -239,10 +242,15 @@ def run_preprocessing(args, config, logger):
     case_entries = []
     for patient_dir in patient_dirs:
         case_id = patient_dir.name
+        preprocessed_path = (
+            preprocessed_out / case_id
+            if config.data.input_mode == "patch_case_package"
+            else preprocessed_out / f"{case_id}.npz"
+        )
         case_entries.append((
             case_id,
             patient_dir,
-            preprocessed_out / f"{case_id}.npz",
+            preprocessed_path,
             reports_out / f"{case_id}.json",
         ))
 
@@ -259,7 +267,13 @@ def run_preprocessing(args, config, logger):
         case_id, patient_dir, npz_out, report_json_out = entry
 
         # Skip if already done
-        if npz_out.exists() and report_json_out.exists():
+        from preprocessing.case_package import is_case_package
+        completed_preprocessing = (
+            is_case_package(npz_out)
+            if config.data.input_mode == "patch_case_package"
+            else npz_out.is_file()
+        )
+        if completed_preprocessing and report_json_out.exists():
             return case_id, "skipped", None
 
         # Find the corresponding report (already converted to .json in reports_out)
@@ -386,7 +400,7 @@ def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
 # ── Tier 1 training ────────────────────────────────────────────────────────────
 
 def run_tier1_training(args, config, logger):
-    from data import Tier1Dataset
+    from data import Tier1Dataset, case_package_collate
     from data.augmentation import get_train_transforms, get_val_transforms
     import torch.utils.data
 
@@ -436,6 +450,7 @@ def run_tier1_training(args, config, logger):
     dataset_kwargs = dict(
         registry=registry,
         reports_dir=str(reports_dir) if reports_dir else None,
+        expected_input_mode=config.data.input_mode,
     )
 
     train_dataset = Tier1Dataset(
@@ -457,10 +472,12 @@ def run_tier1_training(args, config, logger):
         train_dataset, batch_size=batch_size, shuffle=True,
         num_workers=args.num_workers, pin_memory=True,
         drop_last=len(train_dataset) >= batch_size,
+        collate_fn=case_package_collate,
     )
     val_loader = torch.utils.data.DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
+        collate_fn=case_package_collate,
     )
 
     if use_optimized:
@@ -508,7 +525,7 @@ def run_tier1_training(args, config, logger):
 # ── Tier 2 training ────────────────────────────────────────────────────────────
 
 def run_tier2_training(args, config, logger):
-    from data import Tier2Dataset
+    from data import Tier2Dataset, case_package_collate
     from data.augmentation import get_train_transforms, get_val_transforms
     import torch.utils.data
 
@@ -558,6 +575,7 @@ def run_tier2_training(args, config, logger):
         tokenizer=tokenizer,
         max_report_length=config.model.max_report_length,
         registry=registry,
+        expected_input_mode=config.data.input_mode,
     )
     val_dataset = Tier2Dataset(
         data_dir=str(data_dir), 
@@ -566,6 +584,7 @@ def run_tier2_training(args, config, logger):
         tokenizer=tokenizer,
         max_report_length=config.model.max_report_length,
         registry=registry,
+        expected_input_mode=config.data.input_mode,
     )
     logger.info(f"Train: {len(train_dataset)} samples, Val: {len(val_dataset)} samples")
 
@@ -580,10 +599,12 @@ def run_tier2_training(args, config, logger):
         train_dataset, batch_size=batch_size, shuffle=True,
         num_workers=args.num_workers, pin_memory=True,
         drop_last=len(train_dataset) >= batch_size,
+        collate_fn=case_package_collate,
     )
     val_loader = torch.utils.data.DataLoader(
         val_dataset, batch_size=batch_size, shuffle=False,
         num_workers=args.num_workers, pin_memory=True,
+        collate_fn=case_package_collate,
     )
 
     # Find Tier 1 checkpoint

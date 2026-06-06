@@ -14,6 +14,11 @@ from knowledge_graph.diagnosis_finding_mappings import (
     get_diagnosis_index,
 )
 from .report_schema import approved_report_text, assertion_targets, validate_structured_report
+from preprocessing.case_package import (
+    COMPLETE_MARKER,
+    PatchCasePackageReader,
+    is_case_package,
+)
 
 if TYPE_CHECKING:
     from knowledge_graph.data_registry import DataRegistry
@@ -62,6 +67,56 @@ def _load_patient_series_arrays(data, max_series_count: int = DEFAULT_MAX_SERIES
     radiomics_out[:count] = radiomics[:count]
     mask_out[:count] = mask[:count]
     return lung_out, mediastinum_out, radiomics_out, mask_out
+
+
+def _discover_case_packages(data_dir: Path) -> List[Path]:
+    return sorted(
+        marker.parent
+        for marker in data_dir.rglob(COMPLETE_MARKER)
+        if is_case_package(marker.parent)
+    )
+
+
+def _validate_single_input_lineage(data_dir: Path, packages: List[Path]) -> None:
+    legacy_npz = list(data_dir.rglob("*.npz"))
+    if packages and legacy_npz:
+        raise ValueError(
+            "Refusing to mix full-coverage case packages with legacy center-cropped NPZ files"
+        )
+
+
+def _enforce_input_mode(
+    data_dir: Path,
+    packages: List[Path],
+    expected_input_mode: Optional[str],
+) -> None:
+    if expected_input_mode not in {None, "patch_case_package", "legacy_npz"}:
+        raise ValueError(f"Unsupported expected_input_mode: {expected_input_mode}")
+    if expected_input_mode == "patch_case_package" and not packages:
+        raise ValueError(
+            f"patch_case_package mode requires completed case packages in {data_dir}"
+        )
+    if expected_input_mode == "legacy_npz" and packages:
+        raise ValueError(
+            f"legacy_npz mode cannot read full-coverage case packages in {data_dir}"
+        )
+
+
+def _load_model_input(path: str, max_series_count: int) -> Dict:
+    input_path = Path(path)
+    if input_path.is_dir():
+        return PatchCasePackageReader(input_path).read_all_model_inputs()
+    data = np.load(input_path)
+    lung, mediastinum, radiomics, series_mask = _load_patient_series_arrays(
+        data,
+        max_series_count=max_series_count,
+    )
+    return {
+        "lung_window": lung,
+        "mediastinum_window": mediastinum,
+        "radiomics": radiomics,
+        "series_mask": series_mask,
+    }
 
 
 def _apply_series_transform(transform, lung_series, mediastinum_series, series_mask):
@@ -123,6 +178,7 @@ class Tier1Dataset(Dataset):
         seed: int = 42,
         reports_dir: Optional[str] = None,
         max_series_count: int = DEFAULT_MAX_SERIES_COUNT,
+        expected_input_mode: Optional[str] = None,
     ):
         """
         Initialize Tier 1 dataset.
@@ -143,6 +199,7 @@ class Tier1Dataset(Dataset):
         self.registry = registry
         self.reports_dir = Path(reports_dir) if reports_dir else None
         self.max_series_count = max_series_count
+        self.expected_input_mode = expected_input_mode
         
         if registry is None:
             raise ValueError("Tier1Dataset requires a DataRegistry for stable finding IDs")
@@ -167,6 +224,29 @@ class Tier1Dataset(Dataset):
     def _find_samples(self) -> List[Dict]:
         """Find all preprocessed samples."""
         samples = []
+        packages = _discover_case_packages(self.data_dir)
+        _validate_single_input_lineage(self.data_dir, packages)
+        _enforce_input_mode(self.data_dir, packages, self.expected_input_mode)
+        if packages:
+            for package in packages:
+                case_id = package.name
+                report_json = self.reports_dir / f"{case_id}.json"
+                if not report_json.exists():
+                    raise ValueError(
+                        f"No enriched report assertion file for {case_id}: {report_json}"
+                    )
+                with open(report_json, encoding="utf-8") as handle:
+                    report_data = json.load(handle)
+                diagnosis = report_data.get("diagnosis") or (
+                    package.parent.name if package.parent != self.data_dir else "unknown"
+                )
+                samples.append({
+                    "path": str(package),
+                    "report_path": str(report_json),
+                    "diagnosis": normalize_diagnosis_name(diagnosis),
+                    "case_id": case_id,
+                })
+            return samples
         
         # Check for folder structure (diagnosis/case.npz).
         has_subfolders = any(
@@ -243,19 +323,17 @@ class Tier1Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        # Load patient-level preprocessed data. Legacy NPZs are promoted to
-        # a one-series patient bundle for batching compatibility.
-        data = np.load(sample['path'])
-        lung_window, mediastinum_window, radiomics, series_mask = _load_patient_series_arrays(
-            data,
-            max_series_count=self.max_series_count,
-        )
+        model_input = _load_model_input(sample["path"], self.max_series_count)
+        lung_window = model_input["lung_window"]
+        mediastinum_window = model_input["mediastinum_window"]
+        radiomics = model_input["radiomics"]
+        series_mask = model_input["series_mask"]
 
         lung_window, mediastinum_window = _apply_series_transform(
             self.transform,
             lung_window,
             mediastinum_window,
-            series_mask,
+            model_input.get("patch_mask", series_mask),
         )
         
         _, finding_labels, finding_loss_mask, assertion_codes = _load_report_assertion_targets(
@@ -269,7 +347,7 @@ class Tier1Dataset(Dataset):
         else:
             diagnosis_label = get_diagnosis_index(sample['diagnosis'])
         
-        return {
+        result = {
             'lung_window': torch.from_numpy(lung_window),  # (S, D, H, W)
             'mediastinum_window': torch.from_numpy(mediastinum_window),
             'radiomics': torch.from_numpy(radiomics),  # (S, R)
@@ -282,6 +360,16 @@ class Tier1Dataset(Dataset):
             'has_hard_labels': torch.tensor(True),
             'case_id': sample['case_id'],
         }
+        if "patch_mask" in model_input:
+            result.update({
+                "patch_mask": torch.from_numpy(model_input["patch_mask"]),
+                "patch_series_index": torch.from_numpy(
+                    model_input["patch_series_index"]
+                ),
+                "patch_references": model_input["patch_references"],
+                "case_manifest": model_input["case_manifest"],
+            })
+        return result
 
 
 class Tier2Dataset(Dataset):
@@ -312,6 +400,7 @@ class Tier2Dataset(Dataset):
         split_ratio: Tuple[float, float, float] = (0.7, 0.15, 0.15),
         seed: int = 42,
         max_series_count: int = DEFAULT_MAX_SERIES_COUNT,
+        expected_input_mode: Optional[str] = None,
     ):
         """
         Initialize Tier 2 dataset.
@@ -333,6 +422,7 @@ class Tier2Dataset(Dataset):
         self.max_report_length = max_report_length
         self.registry = registry
         self.max_series_count = max_series_count
+        self.expected_input_mode = expected_input_mode
 
         self.preprocessed_dir = self.data_dir / "preprocessed"
         self.reports_dir = self.data_dir / "reports"
@@ -349,9 +439,15 @@ class Tier2Dataset(Dataset):
     def _find_samples(self) -> List[Dict]:
         """Find samples with both preprocessed data and reports."""
         samples = []
+        packages = _discover_case_packages(self.preprocessed_dir)
+        _validate_single_input_lineage(self.preprocessed_dir, packages)
+        _enforce_input_mode(
+            self.preprocessed_dir, packages, self.expected_input_mode
+        )
+        input_paths = packages or list(self.preprocessed_dir.glob("*.npz"))
 
-        for npz_file in self.preprocessed_dir.glob("*.npz"):
-            case_id = npz_file.stem
+        for input_path in input_paths:
+            case_id = input_path.name if input_path.is_dir() else input_path.stem
 
             json_report = self.reports_dir / f"{case_id}.json"
             if json_report.exists():
@@ -368,7 +464,7 @@ class Tier2Dataset(Dataset):
                 diagnosis = report_data.get('diagnosis', 'unknown')
 
                 samples.append({
-                    'npz_path': str(npz_file),
+                    'npz_path': str(input_path),
                     'report_path': str(report_file),
                     'case_id': case_id,
                     'diagnosis': normalize_diagnosis_name(diagnosis or 'unknown'),
@@ -403,19 +499,17 @@ class Tier2Dataset(Dataset):
     def __getitem__(self, idx: int) -> Dict[str, torch.Tensor]:
         sample = self.samples[idx]
         
-        # Load patient-level preprocessed data. Legacy NPZs are promoted to
-        # a one-series patient bundle for batching compatibility.
-        data = np.load(sample['npz_path'])
-        lung_window, mediastinum_window, radiomics, series_mask = _load_patient_series_arrays(
-            data,
-            max_series_count=self.max_series_count,
-        )
+        model_input = _load_model_input(sample["npz_path"], self.max_series_count)
+        lung_window = model_input["lung_window"]
+        mediastinum_window = model_input["mediastinum_window"]
+        radiomics = model_input["radiomics"]
+        series_mask = model_input["series_mask"]
 
         lung_window, mediastinum_window = _apply_series_transform(
             self.transform,
             lung_window,
             mediastinum_window,
-            series_mask,
+            model_input.get("patch_mask", series_mask),
         )
         
         _, finding_labels, finding_loss_mask, assertion_codes = _load_report_assertion_targets(
@@ -455,7 +549,7 @@ class Tier2Dataset(Dataset):
             report_ids = np.zeros(self.max_report_length, dtype=np.int64)
             report_mask = np.zeros(self.max_report_length, dtype=np.int64)
         
-        return {
+        result = {
             'lung_window': torch.from_numpy(lung_window),
             'mediastinum_window': torch.from_numpy(mediastinum_window),
             'radiomics': torch.from_numpy(radiomics),
@@ -470,6 +564,16 @@ class Tier2Dataset(Dataset):
             'report_mask': torch.from_numpy(report_mask),
             'case_id': sample['case_id'],
         }
+        if "patch_mask" in model_input:
+            result.update({
+                "patch_mask": torch.from_numpy(model_input["patch_mask"]),
+                "patch_series_index": torch.from_numpy(
+                    model_input["patch_series_index"]
+                ),
+                "patch_references": model_input["patch_references"],
+                "case_manifest": model_input["case_manifest"],
+            })
+        return result
 
 
 class CombinedDataset(Dataset):
@@ -522,6 +626,46 @@ class CombinedDataset(Dataset):
             return self.tier2_dataset[sample_idx]
 
 
+def case_package_collate(batch: List[Dict]) -> Dict:
+    """Pad variable patch/series counts without discarding valid evidence."""
+    from torch.utils.data._utils.collate import default_collate
+
+    if not batch or "patch_mask" not in batch[0]:
+        return default_collate(batch)
+    if any("patch_mask" not in item for item in batch):
+        raise ValueError("Refusing to collate mixed legacy and case-package samples")
+
+    batch_size = len(batch)
+    max_patches = max(item["patch_mask"].shape[0] for item in batch)
+    max_series = max(item["series_mask"].shape[0] for item in batch)
+    patch_shape = batch[0]["lung_window"].shape[1:]
+    radiomics_dim = batch[0]["radiomics"].shape[-1]
+    output = {
+        "lung_window": torch.zeros((batch_size, max_patches, *patch_shape), dtype=torch.float32),
+        "mediastinum_window": torch.zeros((batch_size, max_patches, *patch_shape), dtype=torch.float32),
+        "radiomics": torch.zeros((batch_size, max_patches, radiomics_dim), dtype=torch.float32),
+        "patch_mask": torch.zeros((batch_size, max_patches), dtype=torch.float32),
+        "patch_series_index": torch.full((batch_size, max_patches), -1, dtype=torch.long),
+        "series_mask": torch.zeros((batch_size, max_series), dtype=torch.float32),
+        "patch_references": [item["patch_references"] for item in batch],
+        "case_manifest": [item["case_manifest"] for item in batch],
+    }
+    variable_keys = set(output)
+    for batch_index, item in enumerate(batch):
+        patch_count = item["patch_mask"].shape[0]
+        series_count = item["series_mask"].shape[0]
+        output["lung_window"][batch_index, :patch_count] = item["lung_window"]
+        output["mediastinum_window"][batch_index, :patch_count] = item["mediastinum_window"]
+        output["radiomics"][batch_index, :patch_count] = item["radiomics"]
+        output["patch_mask"][batch_index, :patch_count] = item["patch_mask"]
+        output["patch_series_index"][batch_index, :patch_count] = item["patch_series_index"]
+        output["series_mask"][batch_index, :series_count] = item["series_mask"]
+    for key in batch[0]:
+        if key not in variable_keys:
+            output[key] = default_collate([item[key] for item in batch])
+    return output
+
+
 def create_data_loaders(
     config,
     tier: int,
@@ -555,6 +699,7 @@ def create_data_loaders(
             'registry': registry,
             'reports_dir': config.tier1_reports_dir,
             'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
+            'expected_input_mode': getattr(config.data, 'input_mode', None),
         }
         batch_size = config.tier1.batch_size
     else:
@@ -565,6 +710,7 @@ def create_data_loaders(
             'max_report_length': config.model.max_report_length,
             'registry': registry,
             'max_series_count': int(getattr(config.data, 'max_series_count', DEFAULT_MAX_SERIES_COUNT)),
+            'expected_input_mode': getattr(config.data, 'input_mode', None),
         }
         batch_size = config.tier2.batch_size
     
@@ -596,6 +742,7 @@ def create_data_loaders(
         num_workers=config.tier1.num_workers if tier == 1 else config.tier2.num_workers,
         pin_memory=config.tier1.pin_memory if tier == 1 else config.tier2.pin_memory,
         drop_last=True,
+        collate_fn=case_package_collate,
     )
     
     val_loader = torch.utils.data.DataLoader(
@@ -604,6 +751,7 @@ def create_data_loaders(
         shuffle=False,
         num_workers=config.tier1.num_workers if tier == 1 else config.tier2.num_workers,
         pin_memory=config.tier1.pin_memory if tier == 1 else config.tier2.pin_memory,
+        collate_fn=case_package_collate,
     )
     
     test_loader = torch.utils.data.DataLoader(
@@ -612,6 +760,7 @@ def create_data_loaders(
         shuffle=False,
         num_workers=config.tier1.num_workers if tier == 1 else config.tier2.num_workers,
         pin_memory=config.tier1.pin_memory if tier == 1 else config.tier2.pin_memory,
+        collate_fn=case_package_collate,
     )
     
     return train_loader, val_loader, test_loader

@@ -77,7 +77,8 @@ class DicomLoader:
     def load_valid_series(
         self,
         dicom_dir: Union[str, Path],
-        max_series_count: int = 4,
+        max_series_count: Optional[int] = None,
+        allow_fallback: bool = True,
     ) -> List[Dict]:
         """Load accepted patient-level CT series with fallback to best available."""
         dicom_dir = Path(dicom_dir)
@@ -88,7 +89,11 @@ class DicomLoader:
                 "series_utils unavailable; used legacy best-series loader"
             )
             return [{"volume": volume, "metadata": metadata}]
-        return load_patient_valid_series(dicom_dir, max_series_count=max_series_count)
+        return load_patient_valid_series(
+            dicom_dir,
+            max_series_count=max_series_count,
+            allow_fallback=allow_fallback,
+        )
 
     def load_series(self, dicom_dir: Union[str, Path]) -> Tuple[np.ndarray, dict]:
         """

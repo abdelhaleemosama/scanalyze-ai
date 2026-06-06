@@ -7,6 +7,7 @@ from .finding_classifier import FindingClassifier
 from .diagnosis_reasoner import DiagnosisReasoner
 from .report_generator import ReportGenerator
 from .pretrained import PretrainedArtifactManifest, resolve_pretrained_manifest
+from .hierarchical_aggregation import HierarchicalPatchAggregator
 
 __all__ = [
     'FeatureExtractor',
@@ -18,4 +19,5 @@ __all__ = [
     'ReportGenerator',
     'PretrainedArtifactManifest',
     'resolve_pretrained_manifest',
+    'HierarchicalPatchAggregator',
 ]

@@ -107,6 +107,12 @@ class FindingClassifier(nn.Module):
         """Get probabilities."""
         logits = self.forward(features)
         return torch.sigmoid(logits)
+
+    def finding_score(self, features: torch.Tensor, finding_index: int) -> torch.Tensor:
+        """Return one differentiable scalar per sample for targeted attribution."""
+        if not 0 <= finding_index < self.num_findings:
+            raise IndexError(f"finding_index out of range: {finding_index}")
+        return self.forward(features)[:, finding_index]
     
     def predict(self, features: torch.Tensor, threshold: float = 0.5) -> torch.Tensor:
         """Get binary predictions."""

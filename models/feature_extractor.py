@@ -11,6 +11,7 @@ from .pretrained import (
     load_verified_pretrained,
     random_initialization_report,
 )
+from .hierarchical_aggregation import HierarchicalPatchAggregator
 
 logger = logging.getLogger(__name__)
 
@@ -139,6 +140,8 @@ class ResNet3D(nn.Module):
         
         self.avgpool = nn.AdaptiveAvgPool3d((1, 1, 1))
         self.fc = nn.Linear(512 * block.expansion, num_classes)
+        self.retain_feature_maps = False
+        self.last_feature_map = None
         
         # Initialize weights
         for m in self.modules():
@@ -192,6 +195,7 @@ class ResNet3D(nn.Module):
         x = self.layer2(x)
         x = self.layer3(x)
         x = self.layer4(x)
+        self.last_feature_map = x if self.retain_feature_maps else None
         
         x = self.avgpool(x)
         x = torch.flatten(x, 1)
@@ -386,6 +390,7 @@ class FeatureExtractor(nn.Module):
         radiomics_output_dim: int = 256,
         fused_dim: int = 512,
         dropout: float = 0.3,
+        patch_processing_group_size: int = 8,
     ):
         super().__init__()
         
@@ -416,6 +421,7 @@ class FeatureExtractor(nn.Module):
         )
         
         self.output_dim = fused_dim
+        self.patch_processing_group_size = max(1, int(patch_processing_group_size))
         self.enable_multiseries = True
         attention_hidden_dim = max(64, fused_dim // 2)
         self.series_attention = nn.Sequential(
@@ -424,6 +430,9 @@ class FeatureExtractor(nn.Module):
             nn.Linear(attention_hidden_dim, 1),
         )
         self.last_series_attention = None
+        self.last_patch_attention = None
+        self.last_patch_feature_maps = None
+        self.patch_study_aggregator = HierarchicalPatchAggregator(fused_dim)
 
         logger.info(f"FeatureExtractor: fused_dim={fused_dim}")
 
@@ -461,11 +470,67 @@ class FeatureExtractor(nn.Module):
         mediastinum_window: torch.Tensor,
         radiomics: torch.Tensor,
         series_mask: Optional[torch.Tensor] = None,
+        patch_series_index: Optional[torch.Tensor] = None,
+        patch_mask: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
         """
         Supports legacy single-series tensors and patient-level multi-series tensors.
         """
         self.last_series_attention = None
+        self.last_patch_attention = None
+        self.last_patch_feature_maps = None
+
+        if patch_series_index is not None:
+            if patch_mask is None or series_mask is None:
+                raise ValueError(
+                    "Patch inputs require patch_mask and series_mask"
+                )
+            batch_size, patch_count = patch_series_index.shape
+            valid = patch_mask.reshape(-1).bool()
+            flat_lung = lung_window.reshape(
+                batch_size * patch_count, *lung_window.shape[2:]
+            )[valid]
+            flat_mediastinum = mediastinum_window.reshape(
+                batch_size * patch_count, *mediastinum_window.shape[2:]
+            )[valid]
+            flat_radiomics = radiomics.reshape(
+                batch_size * patch_count, radiomics.shape[-1]
+            )[valid]
+            encoded_groups = []
+            retained_lung_maps = []
+            retained_mediastinum_maps = []
+            for start in range(0, flat_radiomics.shape[0], self.patch_processing_group_size):
+                end = start + self.patch_processing_group_size
+                encoded_groups.append(self._forward_single_series(
+                    flat_lung[start:end],
+                    flat_mediastinum[start:end],
+                    flat_radiomics[start:end],
+                ))
+                if self.cnn.lung_path.retain_feature_maps:
+                    retained_lung_maps.append(self.cnn.lung_path.last_feature_map)
+                    retained_mediastinum_maps.append(self.cnn.med_path.last_feature_map)
+            if not encoded_groups:
+                raise ValueError("Every study batch must contain at least one valid patch")
+            encoded = torch.cat(encoded_groups, dim=0)
+            flat_features = encoded.new_zeros(
+                (batch_size * patch_count, encoded.shape[-1])
+            )
+            flat_features[valid] = encoded
+            patch_features = flat_features.reshape(batch_size, patch_count, -1)
+            study_features, attention = self.patch_study_aggregator(
+                patch_features,
+                patch_series_index,
+                patch_mask,
+                series_mask,
+            )
+            self.last_patch_attention = attention["patch_attention"].detach()
+            self.last_series_attention = attention["series_attention"].detach()
+            if retained_lung_maps:
+                self.last_patch_feature_maps = {
+                    "lung": retained_lung_maps,
+                    "mediastinum": retained_mediastinum_maps,
+                }
+            return study_features
 
         if radiomics.dim() == 3:
             if not self.enable_multiseries:
@@ -509,6 +574,13 @@ class FeatureExtractor(nn.Module):
 
     def get_pretrained_initialization_report(self) -> Dict:
         return self.cnn.initialization_report
+
+    def set_visualization_mode(self, enabled: bool) -> None:
+        """Retain patch feature maps only when attribution is explicitly requested."""
+        self.cnn.lung_path.retain_feature_maps = bool(enabled)
+        self.cnn.med_path.retain_feature_maps = bool(enabled)
+        if not enabled:
+            self.last_patch_feature_maps = None
 
     def set_pretrained_initialization_report(self, report: Dict) -> None:
         if not isinstance(report, dict) or "initialization_mode" not in report:

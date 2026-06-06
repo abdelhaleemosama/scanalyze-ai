@@ -10,6 +10,8 @@ import os
 @dataclass
 class DataConfig:
     """Data-related configuration."""
+    input_mode: str = "patch_case_package"
+
     # Input dimensions
     num_slices: int = 128
     slice_height: int = 256
@@ -27,8 +29,12 @@ class DataConfig:
     # Radiomics
     radiomics_features_dim: int = 1500
 
-    # Patient-level multi-series input
+    # Legacy NPZ-only cap; never used by patch case packages.
     max_series_count: int = 4
+
+    # Full-coverage physical patches
+    patch_shape: List[int] = field(default_factory=lambda: [96, 160, 160])
+    patch_overlap: List[int] = field(default_factory=lambda: [32, 48, 48])
 
     # Labels — Set dynamically from DataRegistry at runtime.
     # None means "will be populated from data + KG discovery".
@@ -48,6 +54,7 @@ class ModelConfig:
     unfreeze_layer4: bool = True
     unfreeze_earlier_layers: bool = False
     backbone_learning_rate_multiplier: float = 0.1
+    patch_processing_group_size: int = 8
     cnn_feature_dim: int = 2048
     
     # Fusion

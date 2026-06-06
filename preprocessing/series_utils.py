@@ -84,6 +84,7 @@ def _metadata(path: Path, ds) -> Dict:
         "image_position_patient": _float_list(getattr(ds, "ImagePositionPatient", []), 3),
         "image_orientation_patient": _float_list(getattr(ds, "ImageOrientationPatient", []), 6),
         "frame_of_reference_uid": str(getattr(ds, "FrameOfReferenceUID", "")) or None,
+        "sop_instance_uid": str(getattr(ds, "SOPInstanceUID", "")) or None,
         "slice_thickness": float(getattr(ds, "SliceThickness", 1) or 1),
     }
 
@@ -142,11 +143,17 @@ def discover_candidate_series(dicom_dir: Path) -> List[Dict]:
             continue
         md = _metadata(path, ds)
         if md["series_instance_uid"]:
-            key = f"uid:{md['series_instance_uid']}"
+            key = (
+                f"study:{md['study_instance_uid'] or 'unknown'}:"
+                f"series:{md['series_instance_uid']}"
+            )
         elif md["filename_series_number"] is not None:
-            key = f"filename-series:{md['filename_series_number']}"
+            key = (
+                f"study:{md['study_instance_uid'] or 'unknown'}:"
+                f"filename-series:{md['filename_series_number']}"
+            )
         else:
-            key = "unknown-series"
+            key = f"study:{md['study_instance_uid'] or 'unknown'}:unknown-series"
         groups.setdefault(key, []).append({"path": path, "metadata": md})
 
     candidates = []
@@ -195,6 +202,15 @@ def _validate(candidate: Dict) -> Dict:
     elif candidate["slice_count"] < 4:
         candidate["accepted"] = False
         candidate["rejection_reason"] = "too_few_slices"
+    elif not candidate.get("pixel_spacing") or not candidate.get("orientation"):
+        candidate["accepted"] = False
+        candidate["rejection_reason"] = "missing_physical_geometry"
+    elif not any(
+        entry["metadata"].get("image_position_patient")
+        for entry in candidate["entries"]
+    ):
+        candidate["accepted"] = False
+        candidate["rejection_reason"] = "missing_slice_positions"
 
     rows = {entry["metadata"].get("rows") for entry in candidate["entries"]}
     columns = {entry["metadata"].get("columns") for entry in candidate["entries"]}
@@ -283,8 +299,26 @@ def _dedupe(candidates: List[Dict]) -> List[Dict]:
         sig = _signature(candidate)
         current = best.get(sig)
         if current is None or _rank(candidate) > _rank(current):
+            if current is not None:
+                current["accepted"] = False
+                current["rejection_reason"] = "duplicate_equivalent_reconstruction"
             best[sig] = candidate
+        else:
+            candidate["accepted"] = False
+            candidate["rejection_reason"] = "duplicate_equivalent_reconstruction"
     return list(best.values())
+
+
+def _series_role(candidate: Dict) -> str:
+    text = " ".join([
+        str(candidate.get("series_description") or ""),
+        str(candidate.get("convolution_kernel") or ""),
+    ]).upper()
+    if any(token in text for token in ("LUNG", "SHARP", "BONE")):
+        return "diagnostic_lung_reconstruction"
+    if any(token in text for token in ("SOFT", "MEDIAST", "STANDARD")):
+        return "diagnostic_soft_tissue_reconstruction"
+    return "diagnostic_ct_reconstruction"
 
 
 def _spacing(entries: List[Dict], first_slice) -> Tuple[float, float, float]:
@@ -347,8 +381,18 @@ def _load_candidate(candidate: Dict) -> Tuple[np.ndarray, Dict]:
         "rows": int(volume.shape[1]),
         "columns": int(volume.shape[2]),
         "coordinate_ordering": _ordering_name([entry for entry, _ in loaded]),
+        "series_role": _series_role(candidate),
         "selection_warnings": list(candidate.get("warnings", [])),
         "rejection_reason": candidate.get("rejection_reason"),
+        "source_slice_references": [
+            {
+                "path": str(entry["path"]),
+                "sop_instance_uid": entry["metadata"].get("sop_instance_uid"),
+                "image_position_patient": entry["metadata"].get("image_position_patient"),
+                "instance_number": entry["metadata"].get("instance_number"),
+            }
+            for entry, _ in loaded
+        ],
     }
     if first_md.get("image_position_patient"):
         metadata["image_position_patient"] = first_md["image_position_patient"]
@@ -364,7 +408,11 @@ def _load_candidate(candidate: Dict) -> Tuple[np.ndarray, Dict]:
     return volume, metadata
 
 
-def load_valid_series(dicom_dir: Path, max_series_count: int = 4) -> List[Dict]:
+def load_valid_series(
+    dicom_dir: Path,
+    max_series_count: Optional[int] = None,
+    allow_fallback: bool = True,
+) -> List[Dict]:
     """Load accepted CT series, falling back to the best available series."""
     candidates = [_validate(candidate) for candidate in discover_candidate_series(dicom_dir)]
     if not candidates:
@@ -372,10 +420,20 @@ def load_valid_series(dicom_dir: Path, max_series_count: int = 4) -> List[Dict]:
 
     accepted = _dedupe([candidate for candidate in candidates if candidate["accepted"]])
     accepted.sort(key=_rank, reverse=True)
-    selected = accepted[:max(1, int(max_series_count))]
+    selected = accepted
+    if max_series_count is not None:
+        selected = accepted[:max(1, int(max_series_count))]
     fallback_used = False
 
     if not selected:
+        if not allow_fallback:
+            rejection_summary = {
+                candidate["series_key"]: candidate.get("rejection_reason")
+                for candidate in candidates
+            }
+            raise ValueError(
+                f"No diagnostic CT series passed physical validation: {rejection_summary}"
+            )
         fallback_used = True
         candidates.sort(key=_rank, reverse=True)
         selected = candidates[:1]
@@ -394,6 +452,17 @@ def load_valid_series(dicom_dir: Path, max_series_count: int = 4) -> List[Dict]:
         metadata["fallback_used"] = fallback_used
         metadata["all_discovered_series_count"] = len(candidates)
         metadata["accepted_series_count"] = len(accepted)
+        metadata["series_routing_audit"] = [
+            {
+                "series_key": item["series_key"],
+                "series_instance_uid": item.get("series_instance_uid"),
+                "accepted": bool(item.get("accepted")),
+                "rejection_reason": item.get("rejection_reason"),
+                "warnings": list(item.get("warnings", [])),
+                "slice_count": int(item.get("slice_count", 0)),
+            }
+            for item in candidates
+        ]
         loaded.append({"volume": volume, "metadata": metadata})
     if not loaded:
         raise ValueError("No selected DICOM series had readable pixel data")

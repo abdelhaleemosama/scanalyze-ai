@@ -73,6 +73,43 @@ class VolumeProcessor:
         
         return volume
 
+    def normalize_full_volume(
+        self,
+        volume: np.ndarray,
+        original_spacing: Tuple[float, float, float],
+    ) -> np.ndarray:
+        """Resample a complete series without cropping or fixed-shape resizing."""
+        spacing_dhw = (
+            (original_spacing[2], original_spacing[1], original_spacing[0])
+            if len(original_spacing) == 3
+            else original_spacing
+        )
+        return self.resample_volume(volume, spacing_dhw, self.target_spacing)
+
+    def get_normalized_transform_metadata(
+        self,
+        original_shape: Tuple[int, int, int],
+        original_spacing: Tuple[float, float, float],
+        original_geometry: Optional[Dict[str, Any]] = None,
+    ) -> dict:
+        """Describe raw-to-normalized geometry with no center crop."""
+        metadata = self.get_transform_metadata(
+            original_shape=original_shape,
+            original_spacing=original_spacing,
+            original_geometry=original_geometry,
+            resample=True,
+            resize=False,
+        )
+        metadata["lineage"] = "full_coverage_physical_patch_v1"
+        metadata["resize_mode"] = "none"
+        metadata["center_crop_or_pad_dhw"] = []
+        metadata["normalized_dhw_to_patient_affine"] = metadata.get(
+            "model_dhw_to_patient_affine"
+        )
+        metadata.pop("model_dhw_to_patient_affine", None)
+        metadata.pop("preprocessed_dhw_to_patient_affine", None)
+        return metadata
+
     def get_transform_metadata(
         self,
         original_shape: Tuple[int, int, int],
@@ -82,16 +119,6 @@ class VolumeProcessor:
         resize: bool = True,
     ) -> dict:
         """Describe the deterministic resample and center crop/pad transform."""
-        metadata = {
-            "original_shape_dhw": [int(value) for value in original_shape],
-            "original_spacing_input": [float(value) for value in original_spacing],
-            "target_spacing_dhw": [float(value) for value in self.target_spacing],
-            "target_shape_dhw": [int(value) for value in self.target_shape],
-            "resample_enabled": bool(resample),
-            "resize_enabled": bool(resize),
-            "resize_mode": "center_pad_or_crop",
-        }
-
         spacing_dhw = (
             (original_spacing[2], original_spacing[1], original_spacing[0])
             if len(original_spacing) == 3
@@ -105,13 +132,25 @@ class VolumeProcessor:
             int(round(float(size) * float(zoom)))
             for size, zoom in zip(original_shape, zoom_factors)
         ]
+        working_shape = list(resampled_shape if resample else original_shape)
+        output_shape = list(self.target_shape if resize else working_shape)
+
+        metadata = {
+            "original_shape_dhw": [int(value) for value in original_shape],
+            "original_spacing_input": [float(value) for value in original_spacing],
+            "target_spacing_dhw": [float(value) for value in self.target_spacing],
+            "target_shape_dhw": [int(value) for value in output_shape],
+            "resample_enabled": bool(resample),
+            "resize_enabled": bool(resize),
+            "resize_mode": "center_pad_or_crop" if resize else "none",
+        }
+
         metadata["spacing_dhw_used_for_resample"] = [float(value) for value in spacing_dhw]
         metadata["resample_zoom_factors_dhw"] = zoom_factors
         metadata["estimated_resampled_shape_dhw"] = resampled_shape
 
         crop_or_pad = []
-        working_shape = list(resampled_shape if resample else original_shape)
-        for dim_index, (source_size, target_size) in enumerate(zip(working_shape, self.target_shape)):
+        for dim_index, (source_size, target_size) in enumerate(zip(working_shape, output_shape)):
             if source_size > target_size:
                 crop_start = int((source_size - target_size) // 2)
                 crop_end = int(crop_start + target_size)

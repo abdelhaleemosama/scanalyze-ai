@@ -85,6 +85,9 @@ class Predictor:
         mediastinum_window: torch.Tensor,
         radiomics: torch.Tensor,
         series_mask: Optional[torch.Tensor] = None,
+        patch_series_index: Optional[torch.Tensor] = None,
+        patch_mask: Optional[torch.Tensor] = None,
+        patch_references: Optional[List] = None,
         generate_report: bool = True,
         num_beams: int = 5,
         max_report_length: int = 512,
@@ -110,6 +113,10 @@ class Predictor:
         radiomics = radiomics.to(self.device)
         if series_mask is not None:
             series_mask = series_mask.to(self.device)
+        if patch_series_index is not None:
+            patch_series_index = patch_series_index.to(self.device)
+        if patch_mask is not None:
+            patch_mask = patch_mask.to(self.device)
 
         # Feature extraction
         features = self.feature_extractor(
@@ -117,6 +124,8 @@ class Predictor:
             mediastinum_window,
             radiomics,
             series_mask,
+            patch_series_index=patch_series_index,
+            patch_mask=patch_mask,
         )
         
         # Finding classification
@@ -139,11 +148,17 @@ class Predictor:
             'diagnosis_probs': diagnosis_probs.cpu().numpy(),
             'diagnosis_idx': diagnosis_idx.cpu().numpy(),
             'features': features.cpu().numpy(),
+            'finding_logits': finding_logits.cpu().numpy(),
         }
         if getattr(self.feature_extractor, 'last_series_attention', None) is not None:
             results['series_attention_weights'] = (
                 self.feature_extractor.last_series_attention.cpu().numpy()
             )
+        if getattr(self.feature_extractor, 'last_patch_attention', None) is not None:
+            results['patch_attention_weights'] = (
+                self.feature_extractor.last_patch_attention.cpu().numpy()
+            )
+            results['patch_references'] = patch_references or []
         
         # Add human-readable labels
         results['predicted_findings'] = self._decode_findings(finding_preds[0].cpu().numpy())
@@ -192,6 +207,17 @@ class Predictor:
         """
         if self.preprocessor is None:
             raise ValueError("Preprocessor not available")
+
+        if self.preprocessor.input_mode == "patch_case_package":
+            from tempfile import TemporaryDirectory
+
+            with TemporaryDirectory(prefix="scanalyze-inference-") as temp_dir:
+                package_dir = Path(temp_dir) / Path(dicom_dir).name
+                self.preprocessor.preprocess_case_package(dicom_dir, package_dir)
+                return self.predict_from_case_package(
+                    str(package_dir),
+                    generate_report=generate_report,
+                )
         
         # Preprocess
         preprocessed = self.preprocessor.preprocess_case(dicom_dir)
@@ -216,6 +242,28 @@ class Predictor:
             mediastinum_window,
             radiomics,
             series_mask=series_mask,
+            generate_report=generate_report,
+        )
+
+    def predict_from_case_package(
+        self,
+        package_dir: str,
+        generate_report: bool = True,
+    ) -> Dict[str, Union[np.ndarray, str, List[str]]]:
+        """Run inference from a completed full-coverage case package."""
+        from preprocessing.case_package import PatchCasePackageReader
+
+        model_input = PatchCasePackageReader(Path(package_dir)).read_all_model_inputs()
+        return self.predict(
+            torch.from_numpy(model_input["lung_window"]).unsqueeze(0),
+            torch.from_numpy(model_input["mediastinum_window"]).unsqueeze(0),
+            torch.from_numpy(model_input["radiomics"]).unsqueeze(0),
+            series_mask=torch.from_numpy(model_input["series_mask"]).unsqueeze(0),
+            patch_series_index=torch.from_numpy(
+                model_input["patch_series_index"]
+            ).unsqueeze(0),
+            patch_mask=torch.from_numpy(model_input["patch_mask"]).unsqueeze(0),
+            patch_references=model_input["patch_references"],
             generate_report=generate_report,
         )
     
@@ -291,6 +339,7 @@ def load_model_for_inference(
         radiomics_output_dim=config.model.radiomics_output_dim,
         fused_dim=config.model.fused_feature_dim,
         dropout=0.0,  # No dropout for inference
+        patch_processing_group_size=config.model.patch_processing_group_size,
     )
     feature_state = checkpoint.get('feature_extractor_state_dict', {})
     checkpoint_has_multiseries = (
@@ -383,6 +432,9 @@ def load_model_for_inference(
         extract_radiomics=True,
         multi_series=True,
         max_series_count=int(getattr(config.data, 'max_series_count', checkpoint.get('max_series_count', 4))),
+        patch_shape=tuple(config.data.patch_shape),
+        patch_overlap=tuple(config.data.patch_overlap),
+        input_mode=config.data.input_mode,
     )
     
     # Load tokenizer - prefer saved tokenizer info from checkpoint

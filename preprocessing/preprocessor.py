@@ -4,7 +4,7 @@ Main preprocessor that orchestrates the full preprocessing pipeline.
 
 import numpy as np
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Union
+from typing import Dict, Optional, Sequence, Tuple, Union
 import logging
 import json
 
@@ -12,6 +12,8 @@ from .dicom_loader import DicomLoader, load_dicom_series
 from .windowing import apply_lung_window, apply_mediastinum_window
 from .volume_processor import VolumeProcessor
 from .radiomics_extractor import RadiomicsExtractor, create_lung_mask
+from .case_package import write_case_package
+from .patch_planner import PatchPlanConfig
 
 logger = logging.getLogger(__name__)
 
@@ -39,6 +41,9 @@ class Preprocessor:
         report_parser=None,  # Optional[ReportNLPParser]
         multi_series: bool = True,
         max_series_count: int = 4,
+        patch_shape: Tuple[int, int, int] = (96, 160, 160),
+        patch_overlap: Tuple[int, int, int] = (32, 48, 48),
+        input_mode: str = "patch_case_package",
     ):
         """
         Initialize the preprocessor.
@@ -58,6 +63,13 @@ class Preprocessor:
         self.report_parser = report_parser
         self.multi_series = multi_series
         self.max_series_count = max(1, int(max_series_count))
+        self.patch_config = PatchPlanConfig(
+            patch_shape_dhw=tuple(patch_shape),
+            overlap_dhw=tuple(patch_overlap),
+        )
+        if input_mode not in {"patch_case_package", "legacy_npz"}:
+            raise ValueError(f"Unsupported preprocessing input_mode: {input_mode}")
+        self.input_mode = input_mode
 
         self.dicom_loader = DicomLoader(backend=dicom_backend)
         self.volume_processor = VolumeProcessor(
@@ -76,6 +88,87 @@ class Preprocessor:
             f"Preprocessor initialized: shape={target_shape}, "
             f"spacing={target_spacing}, radiomics={extract_radiomics}, "
             f"multi_series={multi_series}, max_series_count={self.max_series_count}"
+        )
+
+    def _legacy_radiomics(self, volume_hu: np.ndarray, spacing: Sequence[float]) -> np.ndarray:
+        if self.extract_radiomics and self.radiomics_extractor:
+            radiomics = self.radiomics_extractor.extract(
+                volume_hu,
+                mask=None,
+                spacing=tuple(spacing),
+            )
+            if len(radiomics) < self.radiomics_dim:
+                radiomics = np.pad(radiomics, (0, self.radiomics_dim - len(radiomics)))
+            elif len(radiomics) > self.radiomics_dim:
+                radiomics = radiomics[:self.radiomics_dim]
+            return radiomics.astype(np.float32)
+        return np.zeros(self.radiomics_dim, dtype=np.float32)
+
+    def preprocess_case_package(
+        self,
+        dicom_dir: Union[str, Path],
+        output_dir: Union[str, Path],
+        metadata: Optional[Dict] = None,
+    ) -> Path:
+        """Create the new full-coverage physical-patch lineage."""
+        dicom_dir = Path(dicom_dir)
+        output_dir = Path(output_dir)
+        loaded_series = self.dicom_loader.load_valid_series(
+            dicom_dir,
+            max_series_count=None,
+            allow_fallback=False,
+        )
+        records = []
+        for item in loaded_series:
+            volume_hu = np.asarray(item["volume"], dtype=np.float32)
+            series_metadata = dict(item.get("metadata", {}))
+            original_spacing = tuple(series_metadata.get("spacing", (1.0, 1.0, 1.0)))
+            transform = self.volume_processor.get_normalized_transform_metadata(
+                original_shape=volume_hu.shape,
+                original_spacing=original_spacing,
+                original_geometry=series_metadata,
+            )
+            normalized_hu = self.volume_processor.normalize_full_volume(
+                volume_hu,
+                original_spacing,
+            )
+            records.append({
+                "series_id": series_metadata.get("series_id"),
+                "lung_window": apply_lung_window(normalized_hu),
+                "mediastinum_window": apply_mediastinum_window(normalized_hu),
+                "legacy_radiomics": self._legacy_radiomics(
+                    volume_hu, original_spacing
+                ),
+                "target_spacing_dhw": self.target_spacing,
+                "transform": transform,
+                "source_slice_references": series_metadata.get(
+                    "source_slice_references", []
+                ),
+                "quality": {
+                    "fallback_used": bool(series_metadata.get("fallback_used")),
+                    "selection_warnings": series_metadata.get(
+                        "selection_warnings", []
+                    ),
+                    "series_routing_audit": series_metadata.get(
+                        "series_routing_audit", []
+                    ),
+                    "series_role": series_metadata.get("series_role"),
+                    "study_instance_uid": series_metadata.get("study_instance_uid"),
+                    "series_instance_uid": series_metadata.get("series_instance_uid"),
+                    "coordinate_ordering": series_metadata.get("coordinate_ordering"),
+                },
+            })
+        if not records:
+            raise ValueError(f"No accepted diagnostic series for {dicom_dir}")
+        case_metadata = dict(metadata or {})
+        case_metadata["source_dicom_dir"] = str(dicom_dir)
+        case_metadata["legacy_npz_compatible"] = False
+        return write_case_package(
+            output_dir=output_dir,
+            case_id=str(case_metadata.get("case_id") or dicom_dir.name),
+            series_records=records,
+            patch_config=self.patch_config,
+            case_metadata=case_metadata,
         )
 
     def _json_bytes(self, value) -> np.ndarray:
@@ -277,7 +370,7 @@ class Preprocessor:
         Preprocess a DICOM scan and enrich its associated report with NLP parsing.
 
         Steps:
-        1. Preprocess the DICOM and save as .npz
+        1. Preprocess the DICOM and save a case package or legacy .npz
         2. Read the report file (.txt or .json)
         3. If diagnosis or findings are missing, run report_parser.enrich_report_json()
         4. Save the enriched report as .json
@@ -285,17 +378,27 @@ class Preprocessor:
         Args:
             dicom_dir: Path to DICOM directory
             report_path: Path to report file (.txt or .json)
-            output_npz_path: Destination for preprocessed .npz
+            output_npz_path: Destination case-package directory or legacy .npz
             output_report_json_path: Destination for enriched report .json
 
         Returns:
-            (npz_path, report_json_path)
+            (preprocessed_path, report_json_path)
         """
         report_path = Path(report_path)
         output_report_json_path = Path(output_report_json_path)
 
-        # 1. Preprocess scan
-        npz_path = self.preprocess_and_save(dicom_dir, output_npz_path)
+        # 1. Preprocess scan. NPZ is retained only for explicit legacy callers.
+        output_preprocessed_path = Path(output_npz_path)
+        if output_preprocessed_path.suffix.lower() == ".npz":
+            preprocessed_path = self.preprocess_and_save(
+                dicom_dir, output_preprocessed_path
+            )
+        else:
+            preprocessed_path = self.preprocess_case_package(
+                dicom_dir,
+                output_preprocessed_path,
+                metadata={"case_id": Path(dicom_dir).name},
+            )
 
         # 2. Read report
         try:
@@ -331,7 +434,7 @@ class Preprocessor:
             json.dump(report_data, f, indent=2)
 
         logger.info(f"Saved enriched report to: {output_report_json_path}")
-        return npz_path, output_report_json_path
+        return preprocessed_path, output_report_json_path
 
 
 def preprocess_case(
@@ -358,7 +461,10 @@ def preprocess_case(
     )
     
     if output_path:
-        return preprocessor.preprocess_and_save(dicom_dir, output_path)
+        output_path = Path(output_path)
+        if output_path.suffix.lower() == ".npz":
+            return preprocessor.preprocess_and_save(dicom_dir, output_path)
+        return preprocessor.preprocess_case_package(dicom_dir, output_path)
     else:
         return preprocessor.preprocess(dicom_dir)
 
@@ -405,7 +511,7 @@ def preprocess_dataset(
                             'dicom_dir': case_dir,
                             'diagnosis': diagnosis,
                             'case_id': case_dir.name,
-                            'output_path': output_dir / diagnosis / f"{case_dir.name}.npz",
+                            'output_path': output_dir / diagnosis / case_dir.name,
                         })
     else:
         # Tier2: scans/ and reports/ structure
@@ -415,7 +521,7 @@ def preprocess_dataset(
                 cases.append({
                     'dicom_dir': case_dir,
                     'case_id': case_dir.name,
-                    'output_path': output_dir / f"{case_dir.name}.npz",
+                    'output_path': output_dir / case_dir.name,
                 })
     
     logger.info(f"Found {len(cases)} cases to preprocess")
@@ -426,7 +532,7 @@ def preprocess_dataset(
     def process_case(case_info):
         try:
             metadata = {'diagnosis': case_info.get('diagnosis', ''), 'case_id': case_info['case_id']}
-            preprocessor.preprocess_and_save(
+            preprocessor.preprocess_case_package(
                 case_info['dicom_dir'],
                 case_info['output_path'],
                 metadata=metadata,
