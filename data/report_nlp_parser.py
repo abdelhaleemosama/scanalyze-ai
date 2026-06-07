@@ -30,8 +30,15 @@ from .report_schema import (
     stable_concept_id,
 )
 
+_RUNTIME_NAMESPACE = bool(
+    __package__ and __package__.startswith("scanalyze_ai_runtime.")
+)
+
 if TYPE_CHECKING:
-    from knowledge_graph.data_registry import DataRegistry
+    if _RUNTIME_NAMESPACE:
+        from ..knowledge_graph.data_registry import DataRegistry
+    else:
+        from knowledge_graph.data_registry import DataRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -201,7 +208,10 @@ class ReportNLPParser:
             }
         else:
             try:
-                from knowledge_graph.diagnosis_finding_mappings import CURATED_FINDINGS
+                if _RUNTIME_NAMESPACE:
+                    from ..knowledge_graph.diagnosis_finding_mappings import CURATED_FINDINGS
+                else:
+                    from knowledge_graph.diagnosis_finding_mappings import CURATED_FINDINGS
                 self._findings_list = list(CURATED_FINDINGS)
             except ImportError:
                 self._findings_list = []
@@ -367,7 +377,10 @@ class ReportNLPParser:
         The ml_label may be alias-resolved (e.g. "tb" → "tuberculosis") but is NOT
         collapsed to a shorter generic form unless it's a true synonym.
         """
-        from knowledge_graph.data_registry import DataRegistry
+        if _RUNTIME_NAMESPACE:
+            from ..knowledge_graph.data_registry import DataRegistry
+        else:
+            from knowledge_graph.data_registry import DataRegistry
         normalize = (
             self._registry._normalize_name
             if self._registry is not None

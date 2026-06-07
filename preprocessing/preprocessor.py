@@ -454,7 +454,10 @@ class Preprocessor:
             raise ValueError("A report parser is required to create training report supervision")
 
         # 4. Save enriched report
-        from data.report_schema import validate_structured_report
+        if __package__ and __package__.startswith("scanalyze_ai_runtime."):
+            from ..data.report_schema import validate_structured_report
+        else:
+            from data.report_schema import validate_structured_report
         validate_structured_report(report_data)
         output_report_json_path.parent.mkdir(parents=True, exist_ok=True)
         with open(output_report_json_path, "w", encoding="utf-8") as f:

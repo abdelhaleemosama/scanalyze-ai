@@ -5,12 +5,20 @@ import math
 import re
 from typing import Dict, Iterable, List, Mapping, Optional, Sequence, Set
 
-from data.report_schema import (
-    ASSERTION_EXPLICITLY_ABSENT,
-    ASSERTION_PRESENT,
-    ASSERTION_UNCERTAIN,
-    stable_concept_id,
-)
+if __package__ and __package__.startswith("scanalyze_ai_runtime."):
+    from ..data.report_schema import (
+        ASSERTION_EXPLICITLY_ABSENT,
+        ASSERTION_PRESENT,
+        ASSERTION_UNCERTAIN,
+        stable_concept_id,
+    )
+else:
+    from data.report_schema import (
+        ASSERTION_EXPLICITLY_ABSENT,
+        ASSERTION_PRESENT,
+        ASSERTION_UNCERTAIN,
+        stable_concept_id,
+    )
 
 
 OPINION_CONTRACT_NAME = "scanalyze.findings_only_ranked_opinions"

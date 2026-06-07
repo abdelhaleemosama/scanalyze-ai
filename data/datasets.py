@@ -8,20 +8,39 @@ from typing import Dict, Optional, List, Callable, Tuple, TYPE_CHECKING
 import json
 import logging
 
-from knowledge_graph.soft_label_generator import SoftLabelGenerator
-from knowledge_graph.diagnosis_finding_mappings import (
-    normalize_diagnosis_name,
-    get_diagnosis_index,
-)
 from .report_schema import approved_report_text, assertion_targets, validate_structured_report
-from preprocessing.case_package import (
-    COMPLETE_MARKER,
-    PatchCasePackageReader,
-    is_case_package,
+
+_RUNTIME_NAMESPACE = bool(
+    __package__ and __package__.startswith("scanalyze_ai_runtime.")
 )
+if _RUNTIME_NAMESPACE:
+    from ..knowledge_graph.soft_label_generator import SoftLabelGenerator
+    from ..knowledge_graph.diagnosis_finding_mappings import (
+        normalize_diagnosis_name,
+        get_diagnosis_index,
+    )
+    from ..preprocessing.case_package import (
+        COMPLETE_MARKER,
+        PatchCasePackageReader,
+        is_case_package,
+    )
+else:
+    from knowledge_graph.soft_label_generator import SoftLabelGenerator
+    from knowledge_graph.diagnosis_finding_mappings import (
+        normalize_diagnosis_name,
+        get_diagnosis_index,
+    )
+    from preprocessing.case_package import (
+        COMPLETE_MARKER,
+        PatchCasePackageReader,
+        is_case_package,
+    )
 
 if TYPE_CHECKING:
-    from knowledge_graph.data_registry import DataRegistry
+    if _RUNTIME_NAMESPACE:
+        from ..knowledge_graph.data_registry import DataRegistry
+    else:
+        from knowledge_graph.data_registry import DataRegistry
 
 logger = logging.getLogger(__name__)
 

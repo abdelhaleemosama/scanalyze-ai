@@ -7,24 +7,47 @@ from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
 import logging
 
-from models import (
-    DiagnosisReasoner,
-    FeatureExtractor,
-    FindingClassifier,
-    FindingsGenerator,
-    FindingsOnlyOpinionPipeline,
-    IndependentConfidenceCalibrator,
-    ReportGenerator,
-    validate_opinion_contract,
-    validate_opinion_tokenizer,
+_RUNTIME_NAMESPACE = bool(
+    __package__ and __package__.startswith("scanalyze_ai_runtime.")
 )
-from preprocessing import Preprocessor
-from preprocessing.radiomics_schema import (
-    resolve_radiomics_normalization_path,
-    validate_radiomics_model_contract,
-)
-from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
-from knowledge_graph.data_registry import DataRegistry
+if _RUNTIME_NAMESPACE:
+    from ..models import (
+        DiagnosisReasoner,
+        FeatureExtractor,
+        FindingClassifier,
+        FindingsGenerator,
+        FindingsOnlyOpinionPipeline,
+        IndependentConfidenceCalibrator,
+        ReportGenerator,
+        validate_opinion_contract,
+        validate_opinion_tokenizer,
+    )
+    from ..preprocessing import Preprocessor
+    from ..preprocessing.radiomics_schema import (
+        resolve_radiomics_normalization_path,
+        validate_radiomics_model_contract,
+    )
+    from ..knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
+    from ..knowledge_graph.data_registry import DataRegistry
+else:
+    from models import (
+        DiagnosisReasoner,
+        FeatureExtractor,
+        FindingClassifier,
+        FindingsGenerator,
+        FindingsOnlyOpinionPipeline,
+        IndependentConfidenceCalibrator,
+        ReportGenerator,
+        validate_opinion_contract,
+        validate_opinion_tokenizer,
+    )
+    from preprocessing import Preprocessor
+    from preprocessing.radiomics_schema import (
+        resolve_radiomics_normalization_path,
+        validate_radiomics_model_contract,
+    )
+    from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
+    from knowledge_graph.data_registry import DataRegistry
 from .explainability import AttributionThresholdPolicy, FindingVisualizationService
 
 try:
@@ -32,7 +55,10 @@ try:
     HF_AVAILABLE = True
 except ImportError:
     HF_AVAILABLE = False
-    from data.tokenizer import ReportTokenizer
+    if _RUNTIME_NAMESPACE:
+        from ..data.tokenizer import ReportTokenizer
+    else:
+        from data.tokenizer import ReportTokenizer
 
 logger = logging.getLogger(__name__)
 
@@ -383,7 +409,10 @@ class Predictor:
         visualization_async: bool = False,
     ) -> Dict[str, Union[np.ndarray, str, List[str]]]:
         """Run inference from a completed full-coverage case package."""
-        from preprocessing.case_package import PatchCasePackageReader
+        if _RUNTIME_NAMESPACE:
+            from ..preprocessing.case_package import PatchCasePackageReader
+        else:
+            from preprocessing.case_package import PatchCasePackageReader
 
         reader = PatchCasePackageReader(
             Path(package_dir),
@@ -719,7 +748,10 @@ def load_model_for_inference(
     # Final fallback to custom tokenizer
     if tokenizer is None:
         logger.warning("Using custom ReportTokenizer - report generation may not work correctly")
-        from data.tokenizer import ReportTokenizer
+        if _RUNTIME_NAMESPACE:
+            from ..data.tokenizer import ReportTokenizer
+        else:
+            from data.tokenizer import ReportTokenizer
         vocab_file = getattr(config.data, 'vocab_file', None)
         tokenizer = ReportTokenizer(vocab_path=vocab_file) if vocab_file else ReportTokenizer()
     

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=65", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scanalyze-ai-runtime"
+version = "2.0.0"
+description = "Versioned Scanalyze model, preprocessing, and inference runtime"
+requires-python = ">=3.11"
+dependencies = [
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "numpy>=1.24.0",
+    "scipy>=1.10.0",
+    "pydicom>=2.3.0",
+    "SimpleITK>=2.2.0",
+    "nibabel>=5.0.0",
+    "pyradiomics>=3.0.1",
+    "transformers>=4.30.0",
+    "tokenizers>=0.13.0",
+    "pandas>=2.0.0",
+    "scikit-learn>=1.2.0",
+    "Pillow>=9.5.0",
+    "h5py>=3.8.0",
+    "pyyaml>=6.0",
+]
+
+[tool.setuptools]
+packages = [
+    "scanalyze_ai_runtime",
+    "scanalyze_ai_runtime.config",
+    "scanalyze_ai_runtime.data",
+    "scanalyze_ai_runtime.inference",
+    "scanalyze_ai_runtime.knowledge_graph",
+    "scanalyze_ai_runtime.models",
+    "scanalyze_ai_runtime.preprocessing",
+    "scanalyze_ai_runtime.utils",
+]
+package-dir = { "scanalyze_ai_runtime" = "scanalyze_ai_runtime", "scanalyze_ai_runtime.config" = "config", "scanalyze_ai_runtime.data" = "data", "scanalyze_ai_runtime.inference" = "inference", "scanalyze_ai_runtime.knowledge_graph" = "knowledge_graph", "scanalyze_ai_runtime.models" = "models", "scanalyze_ai_runtime.preprocessing" = "preprocessing", "scanalyze_ai_runtime.utils" = "utils" }
