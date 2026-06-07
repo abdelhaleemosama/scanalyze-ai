@@ -391,6 +391,7 @@ class Tier2Trainer(Trainer):
                 self.config.model.radiomics_ablation_mode,
             ),
             'opinion_contract': self._opinion_contract(),
+            'config': self.config.to_dict() if hasattr(self.config, 'to_dict') else {},
         }
         
         if self.scheduler:

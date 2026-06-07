@@ -5,7 +5,7 @@ from .inference import Predictor, load_model_for_inference
 from .preprocessing import PatchCasePackageReader, Preprocessor, is_case_package
 
 
-RUNTIME_CONTRACT_VERSION = "2.0.0"
+RUNTIME_CONTRACT_VERSION = "2.1.0"
 
 __all__ = [
     "BaseConfig",

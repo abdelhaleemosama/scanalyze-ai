@@ -3,7 +3,7 @@
 import hashlib
 import torch
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Tuple, Union
 import numpy as np
 import logging
 
@@ -62,6 +62,72 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
+STRICT_SERVING_CHECKPOINT_FIELDS = {
+    "config",
+    "feature_extractor_state_dict",
+    "finding_classifier_state_dict",
+    "diagnosis_reasoner_state_dict",
+    "opinion_candidate_generator_state_dict",
+    "opinion_contract",
+    "pretrained_initialization",
+    "model_input_mode",
+    "patch_shape",
+    "patch_overlap",
+    "radiomics_contract",
+    "registry_state",
+    "tokenizer_name",
+}
+STRICT_SERVING_CONFIG_FIELDS = {
+    "data": {
+        "input_mode",
+        "num_slices",
+        "slice_height",
+        "slice_width",
+        "lung_window_center",
+        "lung_window_width",
+        "mediastinum_window_center",
+        "mediastinum_window_width",
+        "target_spacing",
+        "radiomics_features_dim",
+        "radiomics_feature_buckets",
+        "radiomics_anatomy_buckets",
+        "max_series_count",
+        "patch_shape",
+        "patch_overlap",
+    },
+    "model": {
+        "backbone",
+        "patch_processing_group_size",
+        "cnn_feature_dim",
+        "radiomics_hidden_dim",
+        "radiomics_output_dim",
+        "radiomics_ablation_mode",
+        "fused_feature_dim",
+        "finding_hidden_dims",
+        "diagnosis_hidden_dims",
+        "findings_encoder_layers",
+        "decoder_layers",
+        "decoder_heads",
+        "decoder_dim",
+        "decoder_ff_dim",
+        "max_report_length",
+        "visualization_seed_threshold",
+        "visualization_continuation_threshold",
+        "visualization_min_region_voxels",
+    },
+    "tier2": {
+        "opinion_candidate_count",
+        "opinion_diversity_penalty",
+        "opinion_min_candidates",
+        "opinion_max_candidates",
+        "opinion_duplicate_similarity",
+        "opinion_present_threshold",
+        "opinion_uncertain_threshold",
+        "opinion_calibration_temperature",
+        "opinion_calibration_bias",
+    },
+}
+
 
 def _runtime_input_mode(checkpoint_input_mode: str) -> str:
     """Map checkpoint lineage names to supported preprocessing runtime modes."""
@@ -70,6 +136,54 @@ def _runtime_input_mode(checkpoint_input_mode: str) -> str:
     if checkpoint_input_mode in {"legacy_npz", "multi_series"}:
         return "legacy_npz"
     raise ValueError(f"Unsupported checkpoint model_input_mode: {checkpoint_input_mode}")
+
+
+def _validate_strict_serving_checkpoint(
+    checkpoint: Mapping[str, Any],
+    config: Any,
+) -> None:
+    """Reject release checkpoints that require defaults or partial model loading."""
+    missing = sorted(STRICT_SERVING_CHECKPOINT_FIELDS - set(checkpoint))
+    if missing:
+        raise ValueError(
+            f"Strict serving checkpoint is missing required fields: {missing}"
+        )
+    if not isinstance(checkpoint.get("config"), Mapping):
+        raise ValueError("Strict serving checkpoint config must be an object")
+    if not hasattr(config, "to_dict"):
+        raise ValueError("Strict serving requires an effective runtime config")
+
+    runtime_config = config.to_dict()
+    mismatches = {}
+    for section, fields in STRICT_SERVING_CONFIG_FIELDS.items():
+        checkpoint_section = checkpoint["config"].get(section, {})
+        runtime_section = runtime_config.get(section, {})
+        if not isinstance(checkpoint_section, Mapping) or not isinstance(
+            runtime_section,
+            Mapping,
+        ):
+            mismatches[section] = "missing configuration section"
+            continue
+        field_mismatches = {
+            field: {
+                "checkpoint": checkpoint_section.get(field),
+                "runtime": runtime_section.get(field),
+            }
+            for field in sorted(fields)
+            if checkpoint_section.get(field) != runtime_section.get(field)
+        }
+        if field_mismatches:
+            mismatches[section] = field_mismatches
+    if mismatches:
+        raise ValueError(
+            f"Strict serving checkpoint/runtime config mismatch: {mismatches}"
+        )
+    if checkpoint["model_input_mode"] != config.data.input_mode:
+        raise ValueError("Strict serving checkpoint input mode does not match config")
+    if list(checkpoint["patch_shape"]) != list(config.data.patch_shape):
+        raise ValueError("Strict serving checkpoint patch shape does not match config")
+    if list(checkpoint["patch_overlap"]) != list(config.data.patch_overlap):
+        raise ValueError("Strict serving checkpoint patch overlap does not match config")
 
 
 class Predictor:
@@ -577,6 +691,9 @@ def load_model_for_inference(
     config,
     include_report_generator: bool = True,
     device: str = 'cuda',
+    strict_serving: bool = False,
+    source_release: Optional[str] = None,
+    tokenizer_path: Optional[str] = None,
 ) -> Predictor:
     """
     Load trained model for inference.
@@ -592,6 +709,8 @@ def load_model_for_inference(
     """
     # Load checkpoint first to get registry if available
     checkpoint = torch.load(checkpoint_path, map_location=device)
+    if strict_serving:
+        _validate_strict_serving_checkpoint(checkpoint, config)
     checkpoint_digest = hashlib.sha256()
     with open(checkpoint_path, "rb") as checkpoint_file:
         for chunk in iter(lambda: checkpoint_file.read(1024 * 1024), b""):
@@ -685,6 +804,10 @@ def load_model_for_inference(
         feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
         logger.info("Loaded feature_extractor with exact match")
     except RuntimeError as e:
+        if strict_serving:
+            raise ValueError(
+                "Strict serving rejects feature-extractor architecture mismatch"
+            ) from e
         logger.warning(f"Exact match failed: {e}")
         logger.info("Attempting partial load with strict=False...")
         
@@ -747,7 +870,19 @@ def load_model_for_inference(
     
     # Load tokenizer - prefer saved tokenizer info from checkpoint
     tokenizer = None
-    if 'tokenizer_name' in checkpoint:
+    if strict_serving:
+        if not tokenizer_path or not Path(tokenizer_path).exists():
+            raise ValueError("Strict serving requires a bundled tokenizer artifact")
+        if not HF_AVAILABLE:
+            raise ValueError(
+                "Strict serving requires transformers to load the bundled tokenizer"
+            )
+        tokenizer = AutoTokenizer.from_pretrained(
+            tokenizer_path,
+            local_files_only=True,
+        )
+        logger.info("Loaded strict bundled tokenizer from %s", tokenizer_path)
+    elif 'tokenizer_name' in checkpoint:
         tokenizer_name = checkpoint['tokenizer_name']
         logger.info(f"Loading tokenizer from checkpoint: {tokenizer_name}")
         try:
@@ -828,7 +963,11 @@ def load_model_for_inference(
         opinion_calibration_source_split=calibration.get("source_split", "unfitted"),
         visualization_cache_dir=str(Path(config.cache_dir) / "finding_visualizations"),
         visualization_model_version=checkpoint_version,
-        visualization_source_release=checkpoint.get("source_release", checkpoint_version),
+        visualization_source_release=(
+            source_release
+            or checkpoint.get("source_release")
+            or checkpoint_version
+        ),
         visualization_seed_threshold=config.model.visualization_seed_threshold,
         visualization_continuation_threshold=config.model.visualization_continuation_threshold,
         visualization_min_region_voxels=config.model.visualization_min_region_voxels,
