@@ -63,6 +63,15 @@ except ImportError:
 logger = logging.getLogger(__name__)
 
 
+def _runtime_input_mode(checkpoint_input_mode: str) -> str:
+    """Map checkpoint lineage names to supported preprocessing runtime modes."""
+    if checkpoint_input_mode == "patch_case_package":
+        return checkpoint_input_mode
+    if checkpoint_input_mode in {"legacy_npz", "multi_series"}:
+        return "legacy_npz"
+    raise ValueError(f"Unsupported checkpoint model_input_mode: {checkpoint_input_mode}")
+
+
 class Predictor:
     """
     End-to-end predictor for CT scan analysis.
@@ -466,6 +475,17 @@ class Predictor:
             radiomics_mask=model_tensors["radiomics_mask"],
             generate_report=generate_report,
         )
+        case_manifest = model_input["case_manifest"]
+        results["input_contract"] = {
+            "input_mode": "patch_case_package",
+            "case_package_schema": case_manifest["schema_name"],
+            "case_package_version": case_manifest["schema_version"],
+            "case_id": case_manifest["case_id"],
+            "accepted_series_count": case_manifest["accepted_series_count"],
+            "patch_count": case_manifest["patch_count"],
+            "radiomics_contract": case_manifest["radiomics_contract"],
+            "radiomics_audit": model_input["radiomics_audit"],
+        }
         if not generate_visualizations:
             results["finding_visualizations"] = {
                 "status": "disabled",
@@ -577,13 +597,15 @@ def load_model_for_inference(
         for chunk in iter(lambda: checkpoint_file.read(1024 * 1024), b""):
             checkpoint_digest.update(chunk)
     checkpoint_version = checkpoint_digest.hexdigest()
+    checkpoint_input_mode = checkpoint.get("model_input_mode", "legacy_npz")
+    config.data.input_mode = _runtime_input_mode(checkpoint_input_mode)
     config.data.radiomics_normalization_path = resolve_radiomics_normalization_path(
         checkpoint.get("radiomics_contract"),
         config.data.radiomics_normalization_path,
     )
     validate_radiomics_model_contract(
         checkpoint.get("radiomics_contract"),
-        checkpoint.get("model_input_mode", "legacy_npz"),
+        checkpoint_input_mode,
         config.data.radiomics_normalization_path,
         config.data.radiomics_feature_buckets,
         config.data.radiomics_anatomy_buckets,
