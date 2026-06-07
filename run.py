@@ -789,6 +789,15 @@ def run_inference(args, config, logger):
             opinion["text"],
             ", ".join(opinion["supporting_finding_ids"]) or "none",
         )
+    visualization = results.get("finding_visualizations", {})
+    logger.info("Finding visualizations: %s", visualization.get("status", "not requested"))
+    for item in visualization.get("items", []):
+        logger.info(
+            "  - %s: %s%s",
+            item.get("finding_id"),
+            item.get("status"),
+            f" ({item['manifest_path']})" if item.get("manifest_path") else "",
+        )
 
     return results
 

@@ -1,7 +1,7 @@
 """Inference predictor for deployment."""
 
+import hashlib
 import torch
-import torch.nn as nn
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Union
 import numpy as np
@@ -25,6 +25,7 @@ from preprocessing.radiomics_schema import (
 )
 from knowledge_graph import TARGET_FINDINGS, TARGET_DIAGNOSES
 from knowledge_graph.data_registry import DataRegistry
+from .explainability import AttributionThresholdPolicy, FindingVisualizationService
 
 try:
     from transformers import AutoTokenizer
@@ -64,6 +65,13 @@ class Predictor:
         opinion_calibration_temperature: float = 1.0,
         opinion_calibration_bias: float = 0.0,
         opinion_calibration_source_split: str = "unfitted",
+        visualization_cache_dir: Optional[str] = None,
+        visualization_model_version: str = "unknown",
+        visualization_source_release: Optional[str] = None,
+        visualization_seed_threshold: float = 0.7,
+        visualization_continuation_threshold: float = 0.35,
+        visualization_min_region_voxels: int = 8,
+        visualization_cleanup_days: int = 30,
     ):
         """
         Initialize predictor.
@@ -121,6 +129,24 @@ class Predictor:
             min_candidates=opinion_min_candidates,
             max_candidates=opinion_max_candidates,
             duplicate_similarity=opinion_duplicate_similarity,
+        )
+        self.visualization_service = (
+            FindingVisualizationService(
+                feature_extractor=self.feature_extractor,
+                finding_classifier=self.finding_classifier,
+                cache_dir=Path(visualization_cache_dir),
+                model_version=visualization_model_version,
+                source_release=visualization_source_release,
+                device=device,
+                policy=AttributionThresholdPolicy(
+                    seed_threshold=visualization_seed_threshold,
+                    continuation_threshold=visualization_continuation_threshold,
+                    min_region_voxels=visualization_min_region_voxels,
+                ),
+                cleanup_after_days=visualization_cleanup_days,
+            )
+            if visualization_cache_dir
+            else None
         )
 
     def _tokenize_findings(self, findings_text: str, max_length: int):
@@ -260,13 +286,14 @@ class Predictor:
         results['predicted_findings'] = self._decode_findings(finding_preds[0].cpu().numpy())
         results['predicted_diagnosis'] = self.diagnosis_names[diagnosis_idx[0].item()]
         results['diagnosis_confidence'] = diagnosis_probs[0, diagnosis_idx[0]].item()
+        findings = self.findings_generator.from_probabilities(
+            self.finding_names,
+            finding_probs[0].detach().cpu().tolist(),
+        )
+        results["findings"] = findings
         
         # Generate and rank opinions from the findings boundary only.
         if generate_report and self.report_generator is not None and self.tokenizer is not None:
-            findings = self.findings_generator.from_probabilities(
-                self.finding_names,
-                finding_probs[0].detach().cpu().tolist(),
-            )
             findings_ids, findings_mask = self._tokenize_findings(
                 findings["text"],
                 max_report_length,
@@ -294,6 +321,7 @@ class Predictor:
         self,
         dicom_dir: str,
         generate_report: bool = True,
+        generate_visualizations: bool = True,
     ) -> Dict[str, Union[np.ndarray, str, List[str]]]:
         """
         Run inference on DICOM directory.
@@ -317,6 +345,8 @@ class Predictor:
                 return self.predict_from_case_package(
                     str(package_dir),
                     generate_report=generate_report,
+                    generate_visualizations=generate_visualizations,
+                    visualization_async=False,
                 )
         
         # Preprocess
@@ -349,46 +379,121 @@ class Predictor:
         self,
         package_dir: str,
         generate_report: bool = True,
+        generate_visualizations: bool = True,
+        visualization_async: bool = False,
     ) -> Dict[str, Union[np.ndarray, str, List[str]]]:
         """Run inference from a completed full-coverage case package."""
         from preprocessing.case_package import PatchCasePackageReader
 
-        model_input = PatchCasePackageReader(
+        reader = PatchCasePackageReader(
             Path(package_dir),
             normalization_artifact_path=self.radiomics_normalization_path,
             feature_buckets=self.radiomics_feature_buckets,
             anatomy_buckets=self.radiomics_anatomy_buckets,
-        ).read_all_model_inputs()
-        return self.predict(
-            torch.from_numpy(model_input["lung_window"]).unsqueeze(0),
-            torch.from_numpy(model_input["mediastinum_window"]).unsqueeze(0),
-            None,
-            series_mask=torch.from_numpy(model_input["series_mask"]).unsqueeze(0),
-            patch_series_index=torch.from_numpy(
+        )
+        model_input = reader.read_all_model_inputs()
+        model_tensors = {
+            "lung_window": torch.from_numpy(model_input["lung_window"]).unsqueeze(0),
+            "mediastinum_window": torch.from_numpy(
+                model_input["mediastinum_window"]
+            ).unsqueeze(0),
+            "series_mask": torch.from_numpy(model_input["series_mask"]).unsqueeze(0),
+            "patch_series_index": torch.from_numpy(
                 model_input["patch_series_index"]
             ).unsqueeze(0),
-            patch_mask=torch.from_numpy(model_input["patch_mask"]).unsqueeze(0),
-            patch_references=model_input["patch_references"],
-            radiomics_feature_ids=torch.from_numpy(
+            "patch_mask": torch.from_numpy(model_input["patch_mask"]).unsqueeze(0),
+            "radiomics_feature_ids": torch.from_numpy(
                 model_input["radiomics_feature_ids"]
             ).unsqueeze(0),
-            radiomics_anatomy_ids=torch.from_numpy(
+            "radiomics_anatomy_ids": torch.from_numpy(
                 model_input["radiomics_anatomy_ids"]
             ).unsqueeze(0),
-            radiomics_values=torch.from_numpy(
+            "radiomics_values": torch.from_numpy(
                 model_input["radiomics_values"]
             ).unsqueeze(0),
-            radiomics_availability=torch.from_numpy(
+            "radiomics_availability": torch.from_numpy(
                 model_input["radiomics_availability"]
             ).unsqueeze(0),
-            radiomics_quality=torch.from_numpy(
+            "radiomics_quality": torch.from_numpy(
                 model_input["radiomics_quality"]
             ).unsqueeze(0),
-            radiomics_mask=torch.from_numpy(
+            "radiomics_mask": torch.from_numpy(
                 model_input["radiomics_mask"]
             ).unsqueeze(0),
+        }
+        results = self.predict(
+            model_tensors["lung_window"],
+            model_tensors["mediastinum_window"],
+            None,
+            series_mask=model_tensors["series_mask"],
+            patch_series_index=model_tensors["patch_series_index"],
+            patch_mask=model_tensors["patch_mask"],
+            patch_references=model_input["patch_references"],
+            radiomics_feature_ids=model_tensors["radiomics_feature_ids"],
+            radiomics_anatomy_ids=model_tensors["radiomics_anatomy_ids"],
+            radiomics_values=model_tensors["radiomics_values"],
+            radiomics_availability=model_tensors["radiomics_availability"],
+            radiomics_quality=model_tensors["radiomics_quality"],
+            radiomics_mask=model_tensors["radiomics_mask"],
             generate_report=generate_report,
         )
+        if not generate_visualizations:
+            results["finding_visualizations"] = {
+                "status": "disabled",
+                "items": [],
+            }
+            return results
+        if self.visualization_service is None:
+            results["finding_visualizations"] = {
+                "status": "unavailable",
+                "items": [],
+                "error": "Finding visualization service is not configured",
+            }
+            return results
+        arguments = {
+            "model_tensors": model_tensors,
+            "patch_references": model_input["patch_references"],
+            "case_manifest": model_input["case_manifest"],
+            "findings": results["findings"]["items"],
+            "finding_names": self.finding_names,
+            "patch_shape": reader.patch_shape,
+        }
+        return self._attach_finding_visualizations(
+            results,
+            arguments,
+            visualization_async=visualization_async,
+        )
+
+    def _attach_finding_visualizations(
+        self,
+        results: Dict,
+        arguments: Dict,
+        visualization_async: bool = False,
+    ) -> Dict:
+        """Attach visualization references without allowing failures to alter text output."""
+        try:
+            items = (
+                self.visualization_service.submit_case(**arguments)
+                if visualization_async
+                else self.visualization_service.generate_case(**arguments)
+            )
+            completed_status = (
+                "complete"
+                if all(item.get("status") == "complete" for item in items)
+                else "completed_with_failures"
+            )
+            results["finding_visualizations"] = {
+                "status": "queued" if visualization_async else completed_status,
+                "items": items,
+            }
+        except Exception as exc:
+            logger.exception("Finding visualization failed without affecting text inference")
+            results["finding_visualizations"] = {
+                "status": "failed",
+                "items": [],
+                "error": str(exc),
+            }
+        return results
     
     def _decode_findings(self, finding_preds: np.ndarray) -> List[str]:
         """Decode finding predictions to names."""
@@ -438,6 +543,11 @@ def load_model_for_inference(
     """
     # Load checkpoint first to get registry if available
     checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint_digest = hashlib.sha256()
+    with open(checkpoint_path, "rb") as checkpoint_file:
+        for chunk in iter(lambda: checkpoint_file.read(1024 * 1024), b""):
+            checkpoint_digest.update(chunk)
+    checkpoint_version = checkpoint_digest.hexdigest()
     config.data.radiomics_normalization_path = resolve_radiomics_normalization_path(
         checkpoint.get("radiomics_contract"),
         config.data.radiomics_normalization_path,
@@ -662,4 +772,11 @@ def load_model_for_inference(
             config.tier2.opinion_calibration_bias,
         ),
         opinion_calibration_source_split=calibration.get("source_split", "unfitted"),
+        visualization_cache_dir=str(Path(config.cache_dir) / "finding_visualizations"),
+        visualization_model_version=checkpoint_version,
+        visualization_source_release=checkpoint.get("source_release", checkpoint_version),
+        visualization_seed_threshold=config.model.visualization_seed_threshold,
+        visualization_continuation_threshold=config.model.visualization_continuation_threshold,
+        visualization_min_region_voxels=config.model.visualization_min_region_voxels,
+        visualization_cleanup_days=config.model.visualization_cleanup_days,
     )

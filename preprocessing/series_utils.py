@@ -388,7 +388,15 @@ def _load_candidate(candidate: Dict) -> Tuple[np.ndarray, Dict]:
             {
                 "path": str(entry["path"]),
                 "sop_instance_uid": entry["metadata"].get("sop_instance_uid"),
+                "series_instance_uid": entry["metadata"].get("series_instance_uid"),
+                "study_instance_uid": entry["metadata"].get("study_instance_uid"),
+                "frame_of_reference_uid": entry["metadata"].get("frame_of_reference_uid"),
                 "image_position_patient": entry["metadata"].get("image_position_patient"),
+                "image_orientation_patient": entry["metadata"].get("image_orientation_patient"),
+                "pixel_spacing": entry["metadata"].get("pixel_spacing"),
+                "slice_thickness": entry["metadata"].get("slice_thickness"),
+                "rows": entry["metadata"].get("rows"),
+                "columns": entry["metadata"].get("columns"),
                 "instance_number": entry["metadata"].get("instance_number"),
             }
             for entry, _ in loaded

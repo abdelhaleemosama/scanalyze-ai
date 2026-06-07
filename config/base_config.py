@@ -89,6 +89,12 @@ class ModelConfig:
     bos_token_id: int = 101
     eos_token_id: int = 102
 
+    # Required finding visualization
+    visualization_seed_threshold: float = 0.7
+    visualization_continuation_threshold: float = 0.35
+    visualization_min_region_voxels: int = 8
+    visualization_cleanup_days: int = 30
+
 
 @dataclass
 class TrainingConfig:
