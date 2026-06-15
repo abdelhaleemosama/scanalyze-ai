@@ -145,6 +145,36 @@ def _wrap_multi_gpu(model, device: str):
     return model
 
 
+def apply_config_file(config, config_path: str):
+    """Overlay an explicit YAML config onto platform defaults."""
+    if not config_path:
+        return config
+    with open(config_path, "r", encoding="utf-8") as handle:
+        config_data = yaml.safe_load(handle) or {}
+    if not isinstance(config_data, dict):
+        raise ValueError("--config must contain a YAML object")
+
+    for section in ("data", "model", "tier1", "tier2"):
+        values = config_data.get(section, {})
+        if values is None:
+            continue
+        if not isinstance(values, dict):
+            raise ValueError(f"--config section {section} must be an object")
+        target = getattr(config, section)
+        for key, value in values.items():
+            if not hasattr(target, key):
+                raise ValueError(f"Unknown --config field: {section}.{key}")
+            setattr(target, key, value)
+
+    for key, value in config_data.items():
+        if key in {"data", "model", "tier1", "tier2"}:
+            continue
+        if not hasattr(config, key):
+            raise ValueError(f"Unknown --config field: {key}")
+        setattr(config, key, value)
+    return config
+
+
 # ── Preprocessing ──────────────────────────────────────────────────────────────
 
 def run_preprocessing(args, config, logger):
@@ -405,7 +435,56 @@ def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
     logger.info(
         f"DataRegistry: {registry.num_findings} findings, {registry.num_diagnoses} diagnoses"
     )
+    _validate_registry_diagnoses(registry)
     return registry
+
+
+def _validate_registry_diagnoses(registry) -> None:
+    """Reject labels that are plainly descriptors or anatomy, not diagnoses."""
+    non_diagnostic_tokens = {
+        "and",
+        "both",
+        "mild",
+        "moderate",
+        "severe",
+        "minimal",
+        "small",
+        "large",
+        "left",
+        "right",
+        "bilateral",
+        "lung",
+        "lungs",
+        "pleura",
+        "pleural",
+        "mediastinum",
+        "mediastinal",
+        "pancreas",
+        "adrenal",
+        "adrenals",
+        "supra",
+        "renal",
+        "renals",
+        "liver",
+        "spleen",
+        "kidney",
+        "kidneys",
+        "heart",
+        "aorta",
+    }
+    suspicious = []
+    for diagnosis in registry.diagnoses:
+        tokens = [token for token in str(diagnosis).split("_") if token]
+        if diagnosis != "normal" and tokens and all(
+            token in non_diagnostic_tokens for token in tokens
+        ):
+            suspicious.append(diagnosis)
+    if suspicious:
+        raise ValueError(
+            "DataRegistry contains labels that are not diagnoses: "
+            f"{sorted(suspicious)}. Correct the enriched report diagnosis fields, "
+            "then remove cache/data_registry.json before restarting training."
+        )
 
 
 # ── Tier 1 training ────────────────────────────────────────────────────────────
@@ -569,7 +648,11 @@ def run_tier1_training(args, config, logger):
 
     epochs = args.epochs or config.tier1.epochs
 
-    if use_optimized and hasattr(trainer, "fit_with_curriculum"):
+    if (
+        use_optimized
+        and hasattr(trainer, "fit_with_curriculum")
+        and not config.small_dataset_mode
+    ):
         try:
             trainer.fit_with_curriculum(
                 tier1_loader=train_loader,
@@ -586,6 +669,11 @@ def run_tier1_training(args, config, logger):
                 loss_fn=None, epochs=epochs, patience=config.tier1.patience,
             )
     else:
+        if use_optimized and config.small_dataset_mode:
+            logger.info(
+                "Small dataset mode uses one training dataset; skipping adaptive "
+                "curriculum because both curriculum loaders would be identical"
+            )
         trainer.fit(
             train_loader=train_loader, val_loader=val_loader,
             loss_fn=None, epochs=epochs, patience=config.tier1.patience,
@@ -905,6 +993,10 @@ def main():
         else:
             config = get_tier2_config()
 
+    config = apply_config_file(config, args.config)
+    if args.config:
+        logger.info(f"Loaded config overrides from: {args.config}")
+
     # Apply CLI overrides
     config.output_dir = args.output_dir
     config.checkpoint_dir = str(Path(args.output_dir) / "checkpoints")
@@ -914,6 +1006,17 @@ def main():
     Path(config.output_dir).mkdir(parents=True, exist_ok=True)
     Path(config.checkpoint_dir).mkdir(parents=True, exist_ok=True)
     Path(config.cache_dir).mkdir(parents=True, exist_ok=True)
+    logger.info(
+        "Effective training config: input_mode=%s, batch_size=%s, mixed_precision=%s, "
+        "patch_shape=%s, patch_group_size=%s",
+        config.data.input_mode,
+        args.batch_size or (
+            config.tier2.batch_size if args.mode == "tier2" else config.tier1.batch_size
+        ),
+        config.mixed_precision,
+        config.data.patch_shape,
+        config.model.patch_processing_group_size,
+    )
 
     try:
         if args.mode == "anonymize":

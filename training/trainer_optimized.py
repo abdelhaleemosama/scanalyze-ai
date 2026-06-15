@@ -427,6 +427,13 @@ class OptimizedTrainer:
         
         for batch_idx, batch in enumerate(pbar):
             batch = self._move_to_device(batch)
+            if batch_idx == 0:
+                patch_mask = batch.get("patch_mask")
+                logger.info(
+                    "First training batch ready: cases=%s, valid_patches=%s",
+                    batch.get("case_id", "<unknown>"),
+                    int(patch_mask.sum().item()) if patch_mask is not None else "legacy",
+                )
             
             # OPTIMIZATION 1+3: AMP + Gradient Accumulation
             if self.mixed_precision:

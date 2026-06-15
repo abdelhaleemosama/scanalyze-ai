@@ -416,6 +416,13 @@ class OptimizedTier1Trainer(OptimizedTrainer):
                     batch = next(tier2_iter)
             
             batch = self._move_to_device(batch)
+            if batch_idx == 0:
+                patch_mask = batch.get("patch_mask")
+                logger.info(
+                    "First curriculum batch ready: cases=%s, valid_patches=%s",
+                    batch.get("case_id", "<unknown>"),
+                    int(patch_mask.sum().item()) if patch_mask is not None else "legacy",
+                )
             
             # Forward/backward with AMP
             if self.mixed_precision:

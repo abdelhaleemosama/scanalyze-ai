@@ -149,9 +149,17 @@ def _load_model_input(
     }
 
 
-def _apply_series_transform(transform, lung_series, mediastinum_series, series_mask):
+def _apply_series_transform(
+    transform,
+    lung_series,
+    mediastinum_series,
+    series_mask,
+    patch_collection: bool = False,
+):
     if transform is None:
         return lung_series, mediastinum_series
+    if patch_collection and hasattr(transform, "apply_patch_collection"):
+        return transform.apply_patch_collection(lung_series, mediastinum_series)
     lung_aug = lung_series.copy()
     mediastinum_aug = mediastinum_series.copy()
     for index in range(int(series_mask.sum())):
@@ -401,6 +409,7 @@ class Tier1Dataset(Dataset):
             lung_window,
             mediastinum_window,
             model_input.get("patch_mask", series_mask),
+            patch_collection="patch_mask" in model_input,
         )
         
         _, finding_labels, finding_loss_mask, assertion_codes = _load_report_assertion_targets(
@@ -603,6 +612,7 @@ class Tier2Dataset(Dataset):
             lung_window,
             mediastinum_window,
             model_input.get("patch_mask", series_mask),
+            patch_collection="patch_mask" in model_input,
         )
         
         _, finding_labels, finding_loss_mask, assertion_codes = _load_report_assertion_targets(

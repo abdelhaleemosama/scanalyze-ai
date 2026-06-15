@@ -84,6 +84,44 @@ class Augmentation3D:
         mediastinum_window = self._apply_intensity(mediastinum_window)
         
         return lung_window.astype(np.float32), mediastinum_window.astype(np.float32)
+
+    def apply_patch_collection(
+        self,
+        lung_patches: np.ndarray,
+        mediastinum_patches: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        """
+        Apply fast geometry-preserving augmentation to case-package patches.
+
+        Independently rotating/scaling every full-coverage patch is expensive
+        and breaks the physical relationship between patches. Use vectorized
+        intensity augmentation for this input lineage instead.
+        """
+        if np.random.random() > self.apply_prob:
+            return (
+                lung_patches.astype(np.float32, copy=False),
+                mediastinum_patches.astype(np.float32, copy=False),
+            )
+
+        lung = np.asarray(lung_patches, dtype=np.float32)
+        mediastinum = np.asarray(mediastinum_patches, dtype=np.float32)
+        lung = (
+            lung * np.random.uniform(*self.intensity_scale_range)
+            + np.random.uniform(-self.intensity_shift_range, self.intensity_shift_range)
+        )
+        mediastinum = (
+            mediastinum * np.random.uniform(*self.intensity_scale_range)
+            + np.random.uniform(-self.intensity_shift_range, self.intensity_shift_range)
+        )
+        if self.noise_std > 0:
+            lung = lung + np.random.normal(0, self.noise_std, lung.shape).astype(np.float32)
+            mediastinum = mediastinum + np.random.normal(
+                0, self.noise_std, mediastinum.shape
+            ).astype(np.float32)
+        return (
+            np.clip(lung, 0, 1).astype(np.float32, copy=False),
+            np.clip(mediastinum, 0, 1).astype(np.float32, copy=False),
+        )
     
     def _generate_params(self, shape: Tuple[int, int, int]) -> dict:
         """Generate random transformation parameters."""
@@ -221,6 +259,16 @@ class NoAugmentation:
         mediastinum_window: np.ndarray,
     ) -> Tuple[np.ndarray, np.ndarray]:
         return lung_window.astype(np.float32), mediastinum_window.astype(np.float32)
+
+    def apply_patch_collection(
+        self,
+        lung_patches: np.ndarray,
+        mediastinum_patches: np.ndarray,
+    ) -> Tuple[np.ndarray, np.ndarray]:
+        return (
+            lung_patches.astype(np.float32, copy=False),
+            mediastinum_patches.astype(np.float32, copy=False),
+        )
 
 
 def get_train_transforms(config) -> Augmentation3D:
