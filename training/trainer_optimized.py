@@ -718,14 +718,20 @@ class OptimizedTrainer:
         if restore_rng and 'rng_state' in checkpoint:
             rng_state = checkpoint['rng_state']
             if rng_state.get('torch') is not None:
-                torch.random.set_rng_state(rng_state['torch'])
+                try:
+                    torch.random.set_rng_state(rng_state['torch'])
+                except (TypeError, RuntimeError, ValueError) as exc:
+                    logger.warning("Skipping incompatible torch RNG state from checkpoint: %s", exc)
             if rng_state.get('cuda') is not None and torch.cuda.is_available():
-                torch.cuda.set_rng_state_all(rng_state['cuda'])
+                try:
+                    torch.cuda.set_rng_state_all(rng_state['cuda'])
+                except (TypeError, RuntimeError, ValueError) as exc:
+                    logger.warning("Skipping incompatible CUDA RNG state from checkpoint: %s", exc)
             if rng_state.get('numpy') is not None:
                 try:
                     import numpy as np
                     np.random.set_state(rng_state['numpy'])
-                except ImportError:
-                    pass
+                except (ImportError, TypeError, RuntimeError, ValueError) as exc:
+                    logger.warning("Skipping incompatible NumPy RNG state from checkpoint: %s", exc)
         
         logger.info(f"Loaded FULL checkpoint from {path} (epoch {self.current_epoch})")
