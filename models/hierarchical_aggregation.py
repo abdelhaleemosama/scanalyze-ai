@@ -58,7 +58,8 @@ class HierarchicalPatchAggregator(nn.Module):
         if empty_studies.any():
             raise ValueError("Every study must contain at least one valid series")
         series_scores = self.series_attention(series_features).squeeze(-1)
-        series_scores = series_scores.masked_fill(~valid_series, -1e9)
+        mask_value = torch.finfo(series_scores.dtype).min
+        series_scores = series_scores.masked_fill(~valid_series, mask_value)
         series_weights = torch.softmax(series_scores, dim=1)
         study_features = torch.sum(
             series_features * series_weights.unsqueeze(-1), dim=1

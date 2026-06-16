@@ -149,7 +149,9 @@ class NamedRadiomicsEncoder(nn.Module):
         )
         encoded = self.token_encoder(tokens)
         valid = mask.bool()
-        scores = self.attention(encoded).squeeze(-1).masked_fill(~valid, -1e9)
+        scores = self.attention(encoded).squeeze(-1)
+        mask_value = torch.finfo(scores.dtype).min
+        scores = scores.masked_fill(~valid, mask_value)
         empty = ~valid.any(dim=1)
         if empty.any():
             scores = torch.where(empty.unsqueeze(-1), torch.zeros_like(scores), scores)

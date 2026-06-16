@@ -710,7 +710,8 @@ class FeatureExtractor(nn.Module):
             if empty_rows.any():
                 valid_mask[empty_rows, 0] = True
 
-            scores = scores.masked_fill(~valid_mask, -1e9)
+            mask_value = torch.finfo(scores.dtype).min
+            scores = scores.masked_fill(~valid_mask, mask_value)
             weights = torch.softmax(scores, dim=1)
             self.last_series_attention = weights.detach()
             return torch.sum(series_features * weights.unsqueeze(-1), dim=1)
