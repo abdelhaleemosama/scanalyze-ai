@@ -165,12 +165,12 @@ class CheckpointManager:
         best_path = self.checkpoint_dir / 'best.pth'
         
         if best_path.exists():
-            return torch.load(best_path, map_location=map_location)
+            return torch.load(best_path, map_location=map_location, weights_only=False)
         
         if self.metadata['best_checkpoint']:
             filepath = self.checkpoint_dir / self.metadata['best_checkpoint']
             if filepath.exists():
-                return torch.load(filepath, map_location=map_location)
+                return torch.load(filepath, map_location=map_location, weights_only=False)
         
         return None
     
@@ -183,14 +183,14 @@ class CheckpointManager:
         filepath = self.checkpoint_dir / latest['filename']
         
         if filepath.exists():
-            return torch.load(filepath, map_location=map_location)
+            return torch.load(filepath, map_location=map_location, weights_only=False)
         
         return None
     
     def load(self, filename: str, map_location: str = 'cpu') -> Dict[str, Any]:
         """Load a specific checkpoint."""
         filepath = self.checkpoint_dir / filename
-        return torch.load(filepath, map_location=map_location)
+        return torch.load(filepath, map_location=map_location, weights_only=False)
     
     def list_checkpoints(self) -> List[Dict[str, Any]]:
         """List all available checkpoints."""
@@ -219,7 +219,7 @@ def load_partial_checkpoint(
     Returns:
         Checkpoint metadata
     """
-    checkpoint = torch.load(checkpoint_path, map_location=map_location)
+    checkpoint = torch.load(checkpoint_path, map_location=map_location, weights_only=False)
     
     for name, model in models.items():
         key = f'{name}_state_dict'

@@ -693,7 +693,7 @@ class OptimizedTrainer:
     
     def load_checkpoint(self, path: str, load_optimizer: bool = True, restore_rng: bool = True):
         """Load complete checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         
         self.model.load_state_dict(checkpoint['model_state_dict'])
         

@@ -414,7 +414,7 @@ class Tier2Trainer(Trainer):
     
     def load_checkpoint(self, path: str, load_optimizer: bool = True):
         """Load checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         validate_radiomics_model_contract(
             checkpoint.get('radiomics_contract'),
             checkpoint.get('model_input_mode', 'legacy_npz'),
@@ -452,7 +452,7 @@ class Tier2Trainer(Trainer):
     
     def load_tier1_checkpoint(self, path: str):
         """Load only Tier 1 components from checkpoint."""
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         validate_radiomics_model_contract(
             checkpoint.get('radiomics_contract'),
             checkpoint.get('model_input_mode', 'legacy_npz'),

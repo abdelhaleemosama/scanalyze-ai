@@ -540,7 +540,7 @@ class OptimizedTier1Trainer(OptimizedTrainer):
     
     def load_checkpoint(self, path: str, load_optimizer: bool = True, restore_rng: bool = True):
         """Load checkpoint with curriculum state."""
-        checkpoint = torch.load(path, map_location=self.device)
+        checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         validate_radiomics_model_contract(
             checkpoint.get('radiomics_contract'),
             checkpoint.get('model_input_mode', 'legacy_npz'),

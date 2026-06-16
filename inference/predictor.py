@@ -708,7 +708,7 @@ def load_model_for_inference(
         Configured Predictor
     """
     # Load checkpoint first to get registry if available
-    checkpoint = torch.load(checkpoint_path, map_location=device)
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
     if strict_serving:
         _validate_strict_serving_checkpoint(checkpoint, config)
     checkpoint_digest = hashlib.sha256()
