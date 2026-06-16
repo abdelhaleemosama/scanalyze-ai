@@ -46,7 +46,9 @@ class HierarchicalPatchAggregator(nn.Module):
                 )
                 if not valid.any():
                     continue
-                weights = torch.softmax(patch_scores[batch_index, valid], dim=0)
+                weights = torch.softmax(
+                    patch_scores[batch_index, valid], dim=0
+                ).to(dtype=patch_features.dtype)
                 patch_weights[batch_index, valid] = weights
                 series_features[batch_index, series_index] = torch.sum(
                     patch_features[batch_index, valid] * weights.unsqueeze(-1),
@@ -60,7 +62,9 @@ class HierarchicalPatchAggregator(nn.Module):
         series_scores = self.series_attention(series_features).squeeze(-1)
         mask_value = torch.finfo(series_scores.dtype).min
         series_scores = series_scores.masked_fill(~valid_series, mask_value)
-        series_weights = torch.softmax(series_scores, dim=1)
+        series_weights = torch.softmax(series_scores, dim=1).to(
+            dtype=series_features.dtype
+        )
         study_features = torch.sum(
             series_features * series_weights.unsqueeze(-1), dim=1
         )
