@@ -51,7 +51,7 @@ class RadiomicsMLP(nn.Module):
             layers.append(nn.Linear(in_dim, hidden_dim))
             
             if batch_norm:
-                layers.append(nn.BatchNorm1d(hidden_dim))
+                layers.append(nn.LayerNorm(hidden_dim))
             
             if activation == "relu":
                 layers.append(nn.ReLU(inplace=True))
@@ -84,7 +84,7 @@ class RadiomicsMLP(nn.Module):
                 nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
                 if m.bias is not None:
                     nn.init.constant_(m.bias, 0)
-            elif isinstance(m, nn.BatchNorm1d):
+            elif isinstance(m, nn.LayerNorm):
                 nn.init.constant_(m.weight, 1)
                 nn.init.constant_(m.bias, 0)
     
