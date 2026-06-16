@@ -467,15 +467,16 @@ class OptimizedTrainer:
                 if self.mixed_precision:
                     self.scaler.unscale_(self.optimizer)
                     
-                    # Gradient clipping
-                    if gradient_clip > 0:
-                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
-                    
                     # OPTIMIZATION 8: Gradient NaN check
                     if not self.nan_detector.check_gradients(self.model):
                         logger.error(f"NaN gradients at batch {batch_idx}! Skipping update.")
-                        self.optimizer.zero_grad()
+                        self.optimizer.zero_grad(set_to_none=True)
+                        self.scaler.update()
                         continue
+
+                    # Gradient clipping
+                    if gradient_clip > 0:
+                        torch.nn.utils.clip_grad_norm_(self.model.parameters(), gradient_clip)
                     
                     self.scaler.step(self.optimizer)
                     self.scaler.update()
