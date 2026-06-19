@@ -462,8 +462,45 @@ class Predictor:
             ]
             opinion_output = self.opinion_pipeline.build_output(findings, candidates)
             results["findings"] = opinion_output["findings"]
-            results["opinion"] = opinion_output["opinion"]
-        
+            opinion = opinion_output["opinion"]
+
+            # If the text pipeline couldn't verify any candidates, fall back to the
+            # classification head probabilities so callers always get ranked diagnoses.
+            if (
+                len(opinion) == 1
+                and opinion[0].get("status") == "insufficient_evidence"
+                and self.diagnosis_names
+            ):
+                present_finding_ids = [
+                    item["finding_id"]
+                    for item in results.get("findings", {}).get("items", [])
+                    if item.get("assertion") in ("present", "uncertain")
+                ]
+                diag_probs_list = diagnosis_probs[0].detach().cpu().tolist()
+                ranked = list(sorted(
+                    zip(self.diagnosis_names, diag_probs_list),
+                    key=lambda x: x[1],
+                    reverse=True,
+                ))
+                # Always include top 2 to satisfy the ≥2 opinion contract; add more if ≥0.5%
+                top_2 = ranked[:2]
+                extra = [(n, p) for n, p in ranked[2:4] if p >= 0.005]
+                candidates_for_fallback = top_2 + extra
+                fallback = [
+                    {
+                        "rank": rank,
+                        "text": name.replace("_", " ").title(),
+                        "confidence": float(prob),
+                        "supporting_finding_ids": present_finding_ids,
+                        "status": "classification_fallback",
+                    }
+                    for rank, (name, prob) in enumerate(candidates_for_fallback, start=1)
+                ]
+                if fallback:
+                    opinion = fallback
+
+            results["opinion"] = opinion
+
         return results
     
     def predict_from_dicom(
