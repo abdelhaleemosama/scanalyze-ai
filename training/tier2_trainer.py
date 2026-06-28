@@ -413,7 +413,10 @@ class Tier2Trainer(Trainer):
         logger.info(f"Saved Tier 2 checkpoint: {path}")
     
     def load_checkpoint(self, path: str, load_optimizer: bool = True):
-        """Load checkpoint."""
+        """Load checkpoint, expanding finding/diagnosis heads if registry grew."""
+        from utils.checkpoint import expand_checkpoint_heads
+        from knowledge_graph.data_registry import DataRegistry
+
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
         validate_radiomics_model_contract(
             checkpoint.get('radiomics_contract'),
@@ -424,30 +427,44 @@ class Tier2Trainer(Trainer):
             self.config.model.radiomics_ablation_mode,
         )
         validate_opinion_contract(checkpoint.get("opinion_contract"))
-        
+
+        old_registry = None
+        if 'registry_state' in checkpoint:
+            old_registry = DataRegistry.from_dict(checkpoint['registry_state'])
+
+        old_f = old_registry.num_findings if old_registry else self.finding_classifier.num_findings
+        old_d = old_registry.num_diagnoses if old_registry else self.diagnosis_reasoner.num_diagnoses
+        new_f = self.finding_classifier.num_findings
+        new_d = self.diagnosis_reasoner.num_diagnoses
+
+        if new_f != old_f or new_d != old_d:
+            checkpoint = expand_checkpoint_heads(checkpoint, old_f, old_d, new_f, new_d)
+            load_optimizer = False
+            logger.info("Optimizer state skipped — head dimensions changed")
+
         self.feature_extractor.load_state_dict(checkpoint['feature_extractor_state_dict'])
         self.feature_extractor.set_pretrained_initialization_report(
             checkpoint.get('pretrained_initialization')
         )
         self.finding_classifier.load_state_dict(checkpoint['finding_classifier_state_dict'])
         self.diagnosis_reasoner.load_state_dict(checkpoint['diagnosis_reasoner_state_dict'])
-        
+
         if 'opinion_candidate_generator_state_dict' not in checkpoint:
             raise ValueError("Checkpoint is missing findings-only opinion model weights")
         self.report_generator.load_state_dict(
             checkpoint['opinion_candidate_generator_state_dict']
         )
-        
+
         if load_optimizer and 'optimizer_state_dict' in checkpoint:
             self.optimizer.load_state_dict(checkpoint['optimizer_state_dict'])
-        
+
         if self.scheduler and 'scheduler_state_dict' in checkpoint:
             self.scheduler.load_state_dict(checkpoint['scheduler_state_dict'])
-        
+
         self.current_epoch = checkpoint.get('epoch', 0)
         self.global_step = checkpoint.get('global_step', 0)
         self.best_val_loss = checkpoint.get('best_val_loss', float('inf'))
-        
+
         logger.info(f"Loaded Tier 2 checkpoint from {path}")
     
     def load_tier1_checkpoint(self, path: str):

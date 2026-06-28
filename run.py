@@ -212,8 +212,9 @@ def run_preprocessing(args, config, logger):
     )
     logger.info(f"  Converted {converted} report(s)")
 
-    # Step 2: Load NLP parser (RadBERT) for report enrichment
-    logger.info("Step 2: Loading RadBERT NLP parser ...")
+    # Step 2: First-pass NLP enrichment to extract diagnoses (uses curated
+    # 30-finding fallback — findings will be re-extracted in step 4).
+    logger.info("Step 2: First-pass NLP enrichment (extracting diagnoses) ...")
     try:
         nlp_parser = ReportNLPParser(device="auto")
     except Exception as e:
@@ -222,9 +223,6 @@ def run_preprocessing(args, config, logger):
             f"findings supervision: {e}"
         ) from e
 
-    # Enrich or migrate every report before scan preprocessing. This keeps
-    # already-preprocessed scans usable while ensuring training never sees V1
-    # boolean labels or opinion-derived findings.
     from data.report_schema import validate_structured_report
     for report_path in sorted(reports_out.glob("*.json")):
         with open(report_path, "r", encoding="utf-8") as handle:
@@ -236,8 +234,74 @@ def run_preprocessing(args, config, logger):
             json.dump(report_data, handle, indent=2)
         temp_path.replace(report_path)
 
-    # Step 3: Preprocess each patient scan + enrich report
-    logger.info("Step 3: Preprocessing DICOM scans and enriching reports ...")
+    # Step 3: Build DataRegistry from enriched reports. Diagnoses are now
+    # populated, so the KG can expand the findings vocabulary dynamically.
+    logger.info("Step 3: Building DataRegistry for dynamic findings vocabulary ...")
+    from knowledge_graph.data_registry import DataRegistry
+    import os
+
+    use_online = getattr(args, "use_online_apis", False) if args else False
+    umls_key = (getattr(args, "umls_api_key", None) if args else None) or os.getenv("UMLS_API_KEY")
+    bioportal_key = (getattr(args, "bioportal_api_key", None) if args else None) or os.getenv("BIOPORTAL_API_KEY")
+
+    new_registry = DataRegistry()
+    new_registry.build_from_data(
+        tier1_data_dir=None,
+        tier2_data_dir=str(reports_out),
+        use_online_apis=use_online,
+        umls_api_key=umls_key,
+        bioportal_api_key=bioportal_key,
+        kg_cache_path=str(Path(config.cache_dir) / "kg_cache"),
+    )
+
+    # If resuming from a checkpoint, merge with its registry to keep
+    # existing indices stable across incremental batches.
+    resume_ckpt = getattr(args, "resume", None) if args else None
+    base_registry = None
+    if resume_ckpt:
+        ckpt = torch.load(resume_ckpt, map_location="cpu", weights_only=False)
+        if "registry_state" in ckpt:
+            base_registry = DataRegistry.from_dict(ckpt["registry_state"])
+            logger.info(
+                f"Merging with checkpoint registry: "
+                f"{base_registry.num_findings} findings, {base_registry.num_diagnoses} diagnoses"
+            )
+        del ckpt
+
+    if base_registry:
+        registry = base_registry.merge(new_registry)
+    else:
+        registry = new_registry
+
+    logger.info(
+        f"DataRegistry ready: {registry.num_findings} findings, "
+        f"{registry.num_diagnoses} diagnoses"
+    )
+
+    registry_cache = Path(config.cache_dir) / "data_registry.json"
+    registry_cache.parent.mkdir(parents=True, exist_ok=True)
+    registry.save(str(registry_cache))
+
+    # Step 4: Second-pass NLP enrichment with registry — re-extract findings
+    # using the full dynamic vocabulary from the KG.
+    logger.info("Step 4: Re-enriching reports with expanded findings vocabulary ...")
+    nlp_parser.set_registry(registry)
+    for report_path in sorted(reports_out.glob("*.json")):
+        with open(report_path, "r", encoding="utf-8") as handle:
+            report_data = json.load(handle)
+        # Clear stale finding assertions so enrich_report_json re-extracts
+        # with the registry's expanded vocabulary.
+        report_data.pop("finding_assertions", None)
+        report_data.pop("parser_audit", None)
+        report_data = nlp_parser.enrich_report_json(report_data)
+        validate_structured_report(report_data)
+        temp_path = report_path.with_suffix(".json.tmp")
+        with open(temp_path, "w", encoding="utf-8") as handle:
+            json.dump(report_data, handle, indent=2)
+        temp_path.replace(report_path)
+
+    # Step 5: Preprocess each patient scan + enrich report
+    logger.info("Step 5: Preprocessing DICOM scans and enriching reports ...")
     preprocessor_kwargs = dict(
         target_spacing=tuple(config.data.target_spacing),
         target_shape=(
@@ -389,22 +453,37 @@ def run_preprocessing(args, config, logger):
 
 # ── Registry build (shared by Tier 1 and Tier 2) ──────────────────────────────
 
-def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
-    """Build DataRegistry from Tier 2 reports, or load from cache."""
+def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None, resume_checkpoint: str = None):
+    """Build DataRegistry from Tier 2 reports, or load from cache.
+
+    When resuming from a checkpoint that contains a registry, the checkpoint
+    registry is used as the base and merged with any new data so that
+    existing indices stay stable.
+    """
     from knowledge_graph.data_registry import DataRegistry
     import os
 
+    # If resuming, extract the checkpoint's registry as the stable base
+    base_registry = None
+    if resume_checkpoint:
+        ckpt = torch.load(resume_checkpoint, map_location="cpu", weights_only=False)
+        if "registry_state" in ckpt:
+            base_registry = DataRegistry.from_dict(ckpt["registry_state"])
+            logger.info(
+                f"Loaded base registry from checkpoint: "
+                f"{base_registry.num_findings} findings, {base_registry.num_diagnoses} diagnoses"
+            )
+        del ckpt
+
     registry_cache = Path(config.cache_dir) / "data_registry.json"
-    if registry_cache.exists():
+    if registry_cache.exists() and not base_registry:
         logger.info(f"Loading cached DataRegistry from {registry_cache}")
         registry = DataRegistry.load(str(registry_cache))
     else:
-        # Resolve API keys: CLI args > env vars (handled inside MedicalKnowledgeGraph)
         use_online = getattr(args, "use_online_apis", False) if args else False
         umls_key = getattr(args, "umls_api_key", None) if args else None
         bioportal_key = getattr(args, "bioportal_api_key", None) if args else None
 
-        # Fall back to env vars if not passed via CLI
         umls_key = umls_key or os.getenv("UMLS_API_KEY")
         bioportal_key = bioportal_key or os.getenv("BIOPORTAL_API_KEY")
 
@@ -420,8 +499,8 @@ def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
             f"umls={'set' if umls_key else 'not set'}, "
             f"bioportal={'set' if bioportal_key else 'not set'}) ..."
         )
-        registry = DataRegistry()
-        registry.build_from_data(
+        new_registry = DataRegistry()
+        new_registry.build_from_data(
             tier1_data_dir=None,
             tier2_data_dir=tier2_data_dir,
             use_online_apis=use_online,
@@ -429,6 +508,13 @@ def _build_or_load_registry(config, tier2_data_dir: str, logger, args=None):
             bioportal_api_key=bioportal_key,
             kg_cache_path=str(Path(config.cache_dir) / "kg_cache"),
         )
+
+        if base_registry:
+            # Merge: base keeps its indices, new entries are appended
+            registry = base_registry.merge(new_registry)
+        else:
+            registry = new_registry
+
         registry.save(str(registry_cache))
         logger.info(f"DataRegistry cached to {registry_cache}")
 
@@ -571,7 +657,10 @@ def run_tier1_training(args, config, logger):
 
     # ── Build registry ────────────────────────────────────────────────────────
     registry_source = reports_dir if tier1_data else tier2_data
-    registry = _build_or_load_registry(config, str(registry_source), logger, args=args)
+    registry = _build_or_load_registry(
+        config, str(registry_source), logger, args=args,
+        resume_checkpoint=getattr(args, "resume", None),
+    )
 
     # Populate config dimensions from registry
     config.data.num_findings = registry.num_findings
@@ -699,7 +788,10 @@ def run_tier2_training(args, config, logger):
     data_dir = Path(tier2_data)
 
     # ── Build registry ────────────────────────────────────────────────────────
-    registry = _build_or_load_registry(config, tier2_data, logger, args=args)
+    registry = _build_or_load_registry(
+        config, tier2_data, logger, args=args,
+        resume_checkpoint=getattr(args, "resume", None),
+    )
     config.data.num_findings = registry.num_findings
     config.data.num_diagnoses = registry.num_diagnoses
 

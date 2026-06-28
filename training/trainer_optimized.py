@@ -692,9 +692,23 @@ class OptimizedTrainer:
             logger.info(f"New best model (val_loss: {self.best_val_loss:.4f})")
     
     def load_checkpoint(self, path: str, load_optimizer: bool = True, restore_rng: bool = True):
-        """Load complete checkpoint."""
+        """Load complete checkpoint, expanding heads if registry grew."""
+        from utils.checkpoint import expand_checkpoint_heads
+        from knowledge_graph.data_registry import DataRegistry
+
         checkpoint = torch.load(path, map_location=self.device, weights_only=False)
-        
+
+        old_registry = None
+        if 'registry_state' in checkpoint:
+            old_registry = DataRegistry.from_dict(checkpoint['registry_state'])
+        if old_registry and hasattr(self, 'registry') and self.registry is not None:
+            old_f, old_d = old_registry.num_findings, old_registry.num_diagnoses
+            new_f, new_d = self.registry.num_findings, self.registry.num_diagnoses
+            if new_f != old_f or new_d != old_d:
+                checkpoint = expand_checkpoint_heads(checkpoint, old_f, old_d, new_f, new_d)
+                load_optimizer = False
+                logger.info("Optimizer state skipped — head dimensions changed")
+
         self.model.load_state_dict(checkpoint['model_state_dict'])
         
         if load_optimizer and 'optimizer_state_dict' in checkpoint:

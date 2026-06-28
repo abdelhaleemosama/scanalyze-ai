@@ -390,6 +390,52 @@ class DataRegistry:
         
         return labels
     
+    # ── Incremental merge ──────────────────────────────────────────────
+
+    def merge(self, other: 'DataRegistry') -> 'DataRegistry':
+        """
+        Merge another registry into this one for incremental training.
+
+        Preserves all existing indices (findings and diagnoses keep their
+        positions). New entries from `other` are appended at the end.
+        Diagnosis-to-findings mappings are merged with max-confidence.
+
+        Returns self for chaining.
+        """
+        if not self._is_built or not other._is_built:
+            raise RuntimeError("Both registries must be built before merging.")
+
+        new_findings = [f for f in other._findings if f not in self._finding_to_index]
+        new_diagnoses = [d for d in other._diagnoses if d not in self._diagnosis_to_index]
+
+        for f in new_findings:
+            idx = len(self._findings)
+            self._findings.append(f)
+            self._finding_to_index[f] = idx
+            self._index_to_finding[idx] = f
+
+        for d in new_diagnoses:
+            idx = len(self._diagnoses)
+            self._diagnoses.append(d)
+            self._diagnosis_to_index[d] = idx
+            self._index_to_diagnosis[idx] = d
+
+        for diagnosis, findings_map in other._diagnosis_to_findings.items():
+            existing = self._diagnosis_to_findings.get(diagnosis, {})
+            for finding, score in findings_map.items():
+                if finding in self._finding_to_index:
+                    existing[finding] = max(existing.get(finding, 0), score)
+            self._diagnosis_to_findings[diagnosis] = existing
+
+        for diagnosis in self._diagnoses:
+            self._diagnosis_to_findings.setdefault(diagnosis, {})
+
+        logger.info(
+            f"Registry merge: +{len(new_findings)} findings, +{len(new_diagnoses)} diagnoses "
+            f"→ {self.num_findings} findings, {self.num_diagnoses} diagnoses total"
+        )
+        return self
+
     # ── Serialization ───────────────────────────────────────────────────
     
     def to_dict(self) -> dict:

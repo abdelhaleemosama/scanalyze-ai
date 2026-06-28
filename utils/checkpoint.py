@@ -201,6 +201,99 @@ class CheckpointManager:
         return self.metadata.get('best_metric')
 
 
+def _expand_linear(old_weight, old_bias, new_size, dim):
+    """Expand a Linear layer's weight/bias along `dim`, zero-initializing new slots."""
+    old_size = old_weight.shape[dim]
+    if new_size <= old_size:
+        return old_weight, old_bias
+    pad_size = new_size - old_size
+    if dim == 0:
+        # Output dimension (rows)
+        weight = torch.cat([old_weight, torch.zeros(pad_size, old_weight.shape[1])], dim=0)
+        bias = torch.cat([old_bias, torch.zeros(pad_size)]) if old_bias is not None else None
+    else:
+        # Input dimension (columns)
+        weight = torch.cat([old_weight, torch.zeros(old_weight.shape[0], pad_size)], dim=1)
+        bias = old_bias
+    return weight, bias
+
+
+def expand_checkpoint_heads(
+    checkpoint: Dict[str, Any],
+    old_num_findings: int,
+    old_num_diagnoses: int,
+    new_num_findings: int,
+    new_num_diagnoses: int,
+) -> Dict[str, Any]:
+    """
+    Expand finding/diagnosis output heads in a checkpoint state dict.
+
+    Old weights are preserved at their original indices.  New slots are
+    zero-initialized so the model starts uncertain about them.
+
+    Handles both the standard Tier1Trainer layout (separate state dicts)
+    and the optimized trainer layout (single model_state_dict).
+    """
+    if new_num_findings == old_num_findings and new_num_diagnoses == old_num_diagnoses:
+        return checkpoint
+
+    logger.info(
+        f"Expanding checkpoint heads: findings {old_num_findings}→{new_num_findings}, "
+        f"diagnoses {old_num_diagnoses}→{new_num_diagnoses}"
+    )
+
+    def _expand_state_dict(sd, prefix, old_f, new_f, old_d, new_d):
+        expanded = dict(sd)
+        for key in list(expanded.keys()):
+            full_key = f"{prefix}{key}" if prefix else key
+            # FindingClassifier: last Linear output = num_findings
+            if "finding_classifier" in full_key or "finding_queries" in full_key:
+                if key.endswith(".weight") and expanded[key].shape[0] == old_f:
+                    expanded[key], _ = _expand_linear(expanded[key], None, new_f, dim=0)
+                elif key.endswith(".bias") and expanded[key].shape[0] == old_f:
+                    expanded[key] = torch.cat([expanded[key], torch.zeros(new_f - old_f)])
+                elif "finding_queries" in key and expanded[key].shape[0] == old_f:
+                    pad = torch.zeros(new_f - old_f, expanded[key].shape[1])
+                    torch.nn.init.xavier_uniform_(pad)
+                    expanded[key] = torch.cat([expanded[key], pad], dim=0)
+            # DiagnosisReasoner: first Linear input = num_findings, last Linear output = num_diagnoses
+            if "diagnosis_reasoner" in full_key or "diagnosis" in full_key:
+                if key.endswith(".weight") and expanded[key].shape[1] == old_f:
+                    expanded[key], _ = _expand_linear(expanded[key], None, new_f, dim=1)
+                if key.endswith(".weight") and expanded[key].shape[0] == old_d:
+                    expanded[key], _ = _expand_linear(expanded[key], None, new_d, dim=0)
+                elif key.endswith(".bias") and expanded[key].shape[0] == old_d:
+                    expanded[key] = torch.cat([expanded[key], torch.zeros(new_d - old_d)])
+                # finding_proj in DiagnosisReasonerWithFeatures
+                if "finding_proj" in key and key.endswith(".weight") and expanded[key].shape[1] == old_f:
+                    expanded[key], _ = _expand_linear(expanded[key], None, new_f, dim=1)
+                # finding_embeddings
+                if "finding_embeddings" in key and expanded[key].shape[0] == old_f:
+                    pad = torch.zeros(new_f - old_f, expanded[key].shape[1])
+                    torch.nn.init.xavier_uniform_(pad)
+                    expanded[key] = torch.cat([expanded[key], pad], dim=0)
+        return expanded
+
+    # Standard Tier1Trainer: separate *_state_dict keys
+    for sd_key in ["finding_classifier_state_dict", "diagnosis_reasoner_state_dict"]:
+        if sd_key in checkpoint:
+            checkpoint[sd_key] = _expand_state_dict(
+                checkpoint[sd_key], sd_key,
+                old_num_findings, new_num_findings,
+                old_num_diagnoses, new_num_diagnoses,
+            )
+
+    # Optimized trainer: single model_state_dict with dotted keys
+    if "model_state_dict" in checkpoint:
+        checkpoint["model_state_dict"] = _expand_state_dict(
+            checkpoint["model_state_dict"], "",
+            old_num_findings, new_num_findings,
+            old_num_diagnoses, new_num_diagnoses,
+        )
+
+    return checkpoint
+
+
 def load_partial_checkpoint(
     checkpoint_path: str,
     models: Dict[str, torch.nn.Module],
