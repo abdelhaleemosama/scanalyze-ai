@@ -1,10 +1,11 @@
 """Inference module for model deployment."""
 
 from .predictor import Predictor, load_model_for_inference
-from .interpreter import GradCAM3D, interpret_predictions
 from .explainability import (
     AttributionThresholdPolicy,
     FindingVisualizationService,
+    GradCAMPlusPlus3D,
+    HeatmapVisualizer,
     PatchFindingGradCAMPlusPlus,
     extract_hysteresis_regions,
     frame_of_reference_compatible,
@@ -16,10 +17,10 @@ from .explainability import (
 __all__ = [
     'Predictor',
     'load_model_for_inference',
-    'GradCAM3D',
-    'interpret_predictions',
     'AttributionThresholdPolicy',
     'FindingVisualizationService',
+    'GradCAMPlusPlus3D',
+    'HeatmapVisualizer',
     'PatchFindingGradCAMPlusPlus',
     'extract_hysteresis_regions',
     'frame_of_reference_compatible',

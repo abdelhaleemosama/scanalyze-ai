@@ -20,6 +20,129 @@ import torch.nn.functional as F
 
 logger = logging.getLogger(__name__)
 
+
+# ---------------------------------------------------------------------------
+# Compatibility wrappers used by AI Inference visualization_service
+# ---------------------------------------------------------------------------
+
+class GradCAMPlusPlus3D:
+    """Single-volume Grad-CAM++ used by AI Inference's VisualizationService.
+
+    Wraps the feature extractor and produces a combined heatmap from the
+    lung and mediastinum windows for a single finding.
+    """
+
+    def __init__(self, feature_extractor):
+        self.feature_extractor = feature_extractor
+
+    def generate(
+        self,
+        lung_window: "torch.Tensor",
+        mediastinum_window: "torch.Tensor",
+        radiomics: "torch.Tensor",
+        finding_classifier,
+        target_class_idx: int = 0,
+        normalize: bool = True,
+    ) -> Dict:
+        device = next(self.feature_extractor.parameters()).device
+        self.feature_extractor.eval()
+        finding_classifier.eval()
+
+        heatmaps = []
+        for window_tensor in (lung_window, mediastinum_window):
+            volume = window_tensor.to(device)
+            if volume.dim() == 3:
+                volume = volume.unsqueeze(0).unsqueeze(0)
+            elif volume.dim() == 4:
+                volume = volume.unsqueeze(0)
+            volume.requires_grad_(True)
+
+            activations = {}
+            gradients = {}
+
+            target_layer = self._resolve_target_layer()
+
+            def _fwd(module, inp, out):
+                activations["value"] = out.detach()
+
+            def _bwd(module, grad_in, grad_out):
+                gradients["value"] = grad_out[0].detach()
+
+            fwd_handle = target_layer.register_forward_hook(_fwd)
+            bwd_handle = target_layer.register_full_backward_hook(_bwd)
+
+            try:
+                features = self.feature_extractor(volume, radiomics.to(device))
+                if isinstance(features, dict):
+                    features = features.get("fused", features.get("features"))
+                logits = finding_classifier(features)
+
+                self.feature_extractor.zero_grad()
+                finding_classifier.zero_grad()
+
+                target = logits[0, target_class_idx]
+                target.backward(retain_graph=True)
+
+                act = activations["value"]
+                grad = gradients["value"]
+
+                grad_2 = grad.pow(2)
+                grad_3 = grad.pow(3)
+                act_sum = act.sum(dim=(2, 3, 4), keepdim=True)
+                alpha = grad_2 / (2 * grad_2 + act_sum * grad_3 + 1e-8)
+                weights = (alpha * F.relu(grad)).sum(dim=(2, 3, 4), keepdim=True)
+                cam = F.relu((weights * act).sum(dim=1, keepdim=True))
+                cam = F.interpolate(
+                    cam,
+                    size=volume.shape[2:],
+                    mode="trilinear",
+                    align_corners=False,
+                ).squeeze(0).squeeze(0)
+                heatmaps.append(cam.detach().cpu().numpy())
+            finally:
+                fwd_handle.remove()
+                bwd_handle.remove()
+
+        combined = np.maximum(heatmaps[0], heatmaps[1])
+        if normalize and combined.max() > 0:
+            combined = combined / combined.max()
+
+        return {
+            "combined_heatmap": combined,
+            "lung_heatmap": heatmaps[0],
+            "mediastinum_heatmap": heatmaps[1],
+        }
+
+    def _resolve_target_layer(self):
+        if hasattr(self.feature_extractor, "cnn"):
+            cnn = self.feature_extractor.cnn
+            if hasattr(cnn, "layer4"):
+                return cnn.layer4
+            children = list(cnn.children())
+            if children:
+                return children[-1]
+        children = list(self.feature_extractor.children())
+        return children[-1] if children else self.feature_extractor
+
+
+class HeatmapVisualizer:
+    """Sentinel / thin wrapper so AI Inference can detect that the
+    training runtime provides visualization utilities."""
+
+    def overlay_on_slice(
+        self,
+        ct_slice: np.ndarray,
+        heatmap_slice: np.ndarray,
+        threshold: float = 0.3,
+    ) -> np.ndarray:
+        mask = heatmap_slice >= threshold
+        overlay = np.stack([ct_slice] * 3, axis=-1) if ct_slice.ndim == 2 else ct_slice.copy()
+        overlay = overlay.astype(np.float64)
+        if mask.any():
+            intensity = heatmap_slice[mask]
+            overlay[mask, 0] = np.clip(overlay[mask, 0] + intensity * 128, 0, 255)
+        return overlay.astype(np.uint8)
+
 VISUALIZATION_SCHEMA_NAME = "scanalyze.finding_visualization"
 VISUALIZATION_SCHEMA_VERSION = "1.0.0"
 THRESHOLD_POLICY_VERSION = "hysteresis-v1"
