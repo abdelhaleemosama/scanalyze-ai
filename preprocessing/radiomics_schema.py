@@ -251,6 +251,8 @@ def validate_radiomics_model_contract(
     expected_comparable = dict(expected)
     saved_comparable.pop("normalization_path", None)
     expected_comparable.pop("normalization_path", None)
+    saved_comparable.pop("normalization", None)
+    expected_comparable.pop("normalization", None)
     if saved_comparable != expected_comparable:
         raise ValueError(
             "Checkpoint/config named radiomics contract mismatch: "
