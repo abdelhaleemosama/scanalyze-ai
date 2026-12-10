@@ -1,6 +1,10 @@
-# Scanalyze AI Training — v2
+# Scanalyze AI
 
-Two-tier sequential training pipeline for the **Scanalyze** chest CT analysis model. This is the production architecture on the `v2` branch and supersedes earlier knowledge-graph-soft-label revisions: v2 trains a four-module pipeline (feature extractor, finding classifier, diagnosis reasoner, opinion candidate generator) on a single fully-annotated dataset using **assertion-based supervision** (`MaskedAssertionBCE`).
+Training pipeline and model runtime for **Scanalyze**, a chest CT analysis platform. From a CT study, the model detects radiological findings, predicts a diagnosis, and writes 2–4 ranked clinical opinions grounded in those findings.
+
+This is the **v2** architecture. It replaces the earlier knowledge-graph soft-label design with a four-module pipeline: feature extractor, finding classifier, diagnosis reasoner and opinion candidate generator. All four train on a single fully annotated dataset using **assertion-based supervision** (`MaskedAssertionBCE`).
+
+Built with **Python 3.11 · PyTorch · pydicom / SimpleITK · TotalSegmentator + PyRadiomics · Hugging Face Transformers (Bio_ClinicalBERT)**.
 
 ## Pipeline at a Glance
 
@@ -41,7 +45,7 @@ DICOM + structured JSON report
 
 ## What "v2" Means
 
-| | v1 (legacy) | **v2 (this branch)** |
+| | v1 (legacy) | **v2 (this repo)** |
 |---|---|---|
 | Tier 1 supervision | Knowledge-graph-derived soft labels over ~2000 diagnosis-only cases | **MaskedAssertionBCE** on the full single dataset (modules 1–3) |
 | Tier 2 supervision | Real finding labels + report generation on ~200 cases | Fine-tune all four modules (incl. **Opinion Candidate Generator**) on the same dataset |
@@ -71,6 +75,12 @@ DICOM + structured JSON report
 
 ```bash
 pip install -r requirements.txt
+```
+
+To use only the model, preprocessing and inference code from another service, install the repo as the `scanalyze-ai-runtime` package (Python 3.11+):
+
+```bash
+pip install .
 ```
 
 ### 2. Prepare the dataset
@@ -125,18 +135,17 @@ python run.py --mode tier1 \
 python run.py --mode tier2 \
     --tier2_data /path/to/output \
     --output_dir /path/to/output \
-    --tier1_checkpoint /path/to/tier1_best.pth
+    --tier1_checkpoint /path/to/output/checkpoints/tier1/best.pth
 
 # Standalone inference on a DICOM directory
 python run.py --mode inference \
-    --checkpoint /path/to/final_model.pth \
+    --checkpoint /path/to/output/checkpoints/tier2/best.pth \
     --input /path/to/dicom_dir
-
-# Held-out evaluation (AUC-ROC, F1, accuracy, BLEU-4, ROUGE-L)
-python run.py --mode evaluate \
-    --checkpoint /path/to/final_model.pth \
-    --tier2_data /path/to/output
 ```
+
+If you leave out `--tier1_checkpoint`, Tier 2 uses `checkpoints/tier1/best.pth`. If you leave out `--checkpoint`, inference uses the Tier 2 checkpoint, or the Tier 1 one if there's no Tier 2 checkpoint.
+
+**Incremental training.** You can add new batches of cases by preprocessing them and resuming with `--resume <checkpoint>`. The DataRegistry merges with the one saved in the checkpoint, so existing label indices stay stable and the classification heads grow to cover any new findings or diagnoses.
 
 After preprocessing, `output_dir/` contains:
 
@@ -154,9 +163,11 @@ output/
 
 ### 4. Cloud / Kaggle execution
 
+`--platform` loads that platform's hardware preset. On Kaggle, batch sizes are halved automatically on a single T4.
+
 ```bash
-python run.py --mode full --platform kaggle --config config/cloud_config.yaml
-python run.py --mode full --platform aws   --config config/cloud_config.yaml
+python run.py --mode full --platform kaggle --data_dir /kaggle/input/anonymized
+python run.py --mode full --platform aws    --data_dir /path/to/anonymized
 ```
 
 ## Training Details
@@ -167,8 +178,8 @@ python run.py --mode full --platform aws   --config config/cloud_config.yaml
 |---|---|
 | Modules | Feature Extractor, Finding Classifier, Diagnosis Reasoner |
 | Epochs | 50 |
-| Optimizer | AdamW, lr `1e-6` |
-| Batch size | 6 (with gradient accumulation) |
+| Optimizer | AdamW, lr `1e-4`, 5 warmup epochs |
+| Batch size | 4 locally; 8 with the Kaggle dual-T4 or AWS preset |
 | Backbone | MedicalNet ResNet-50, frozen except `layer4` |
 | Finding loss | `MaskedAssertionBCE` — weighted BCE where each finding's assertion state drives target and mask weight |
 | Diagnosis loss | `CrossEntropyLoss` on the diagnosis label |
@@ -203,23 +214,12 @@ The `not_mentioned` masking lets the model learn from partially annotated cases 
 | Opinion Generator input | **Tokenized findings text only** — no image features, raw probabilities, or diagnosis labels |
 | Opinion decoding | Beam search with diversity penalty; produces 2–4 ranked candidates |
 
-Threshold defaults: finding `present` ≥ 0.5, `uncertain` ≥ 0.35.
-
-### Evaluation metrics
-
-| Metric | Component | Target |
-|--------|-----------|--------|
-| AUC-ROC (mean across findings) | Finding detection | ≥ 0.85 |
-| F1 | Finding detection | reported alongside AUC-ROC |
-| Accuracy | Diagnosis classification | ≥ 0.82 |
-| BLEU-4 | Opinion generation | ≥ 0.38 |
-| ROUGE-L | Opinion generation | reported alongside BLEU-4 |
-| Inference latency | End-to-end | ≤ 10 minutes per scan |
+Threshold defaults: finding `present` ≥ 0.5, `uncertain` ≥ 0.35. If the opinion generator returns `insufficient_evidence`, inference falls back to ranking candidates by the classification heads.
 
 ## Project Structure
 
 ```
-AI Training Tier1/
+scanalyze-ai/
 ├── anonymization/          # PDF report extraction + DICOM scan/report anonymization
 ├── config/                 # base_config, tier1_config, tier2_config (platform overlays)
 ├── data/                   # Datasets, augmentation, report NLP parser, report schema, tokenizer
@@ -227,16 +227,17 @@ AI Training Tier1/
 ├── models/                 # Four-module pipeline:
 │                           #   feature_extractor.py, finding_classifier.py,
 │                           #   diagnosis_reasoner.py, opinion_pipeline.py,
-│                           #   fusion.py, hierarchical_aggregation.py,
-│                           #   radiomics_mlp.py, pretrained.py, report_generator.py
+│                           #   hierarchical_aggregation.py, radiomics_mlp.py,
+│                           #   pretrained.py, report_generator.py
 ├── preprocessing/          # DICOM loader, dual-window volume processor, full-coverage patch planner,
 │                           # PyRadiomics named-feature extractor, case-package writer
 ├── training/               # tier1_trainer, tier2_trainer, losses (incl. MaskedAssertionBCE)
-├── inference/              # Predictor + visualization scaffolding
+├── inference/              # Predictor + finding visualization / explainability
 ├── utils/                  # Logging, checkpointing
-├── tests/                  # Contract and integration tests
-├── run.py                  # Entry point (anonymize | full | preprocess | tier1 | tier2 | inference | evaluate)
-├── pyproject.toml
+├── scanalyze_ai_runtime/   # Package entry for the installable runtime
+├── tests/                  # Contract and integration tests (pytest)
+├── run.py                  # Entry point (anonymize | full | preprocess | tier1 | tier2 | inference)
+├── pyproject.toml          # scanalyze-ai-runtime package definition
 └── requirements.txt
 ```
 
@@ -265,31 +266,44 @@ Each preprocessed case is written as a self-describing **case package** (see fol
 Defaults live in `config/`. Override via the CLI or a YAML config:
 
 ```bash
-python run.py --mode tier1 --batch_size 4 --epochs 50 --lr 1e-5
+python run.py --mode tier1 --tier2_data ./output --batch_size 4 --epochs 50
 ```
 
 ```bash
 python run.py --mode full --config my_config.yaml
 ```
 
-YAML config sections: `data`, `model`, `tier1`, `tier2`, plus top-level overrides for shared knobs.
+YAML config sections: `data`, `model`, `tier1`, `tier2`, plus top-level overrides for shared settings.
+
+## Testing
+
+```bash
+pytest tests/
+```
+
+The test suite covers:
+- patch coverage and augmentation;
+- named radiomics and the `MaskedAssertionBCE` loss;
+- report supervision and findings-only opinions;
+- pretrained-weight loading and config loading;
+- the inference input contract, the runtime package and strict serving-checkpoint loading.
 
 ## Hardware Requirements
 
 - **Minimum**: 16 GB RAM, 8 GB VRAM (reduce batch size as needed; mixed precision recommended)
-- **Recommended / used for the Phase 2 results**: NVIDIA RTX 3090 (24 GB VRAM), 64 GB RAM, 500 GB SSD
+- **Recommended**: NVIDIA RTX 3090 (24 GB VRAM), 64 GB RAM, 500 GB SSD
 - **Storage**: ~500 GB for preprocessed case packages on a full dataset
 
 ## Downstream Consumption
 
-The **AI Inference** service imports this repository's preprocessor and predictor directly so the inference-time path is bit-identical to training. Released model checkpoints carry:
+The Scanalyze **AI Inference** service installs this repository as the versioned `scanalyze-ai-runtime` package and uses its preprocessor and predictor directly, so inference runs exactly the same code path as training. Released model checkpoints carry:
 
 - `feature_extractor_state_dict`, `finding_classifier_state_dict`, `diagnosis_reasoner_state_dict`, `opinion_candidate_generator_state_dict`
 - `opinion_contract` (input contract for the Opinion Generator)
 - `registry_state` (DataRegistry findings + diagnoses)
 - `tokenizer_name` (e.g. `emilyalsentzer/Bio_ClinicalBERT`)
 
-See `AI Inference/README.md` and `AI Inference/RELEASE_BUNDLE_CONTRACT.md` for the full release-bundle contract.
+Inference loads checkpoints strictly against this contract, so a model can't be served with a mismatched label space or input format.
 
 ## License
 
